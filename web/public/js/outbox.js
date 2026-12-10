@@ -34,12 +34,13 @@
   const Outbox = {
     async add(items, meta) {
       const now = Date.now();
-      const rows = items.map(it => ({ cid: it.cid || D.uuid(), payload: it, meta, status: 'pending', attempts: 0, nextAt: 0, ts: now, label: `${it.otherNames || ''} ${it.surname || ''}`.trim(), idMask: '*****' + String(it.idNo || '').slice(-3) }));
+      const rows = items.map(it => ({ cid: it.cid || D.uuid(), payload: it, meta, status: 'pending', attempts: 0, nextAt: 0, ts: now, label: `${it.otherNames || ''} ${it.surname || ''}`.trim(), ref: it.sheetNo ? `sheet ${it.sheetNo}${it.rowNo ? ' row ' + it.rowNo : ''}` : '', idMask: '*****' + String(it.idNo || '').slice(-3) }));
       rows.forEach(r => { r.payload.cid = r.cid; });
       await put(rows);
       D.bus.emit('outbox'); Outbox.kick(); return rows.length;
     },
     list: all,
+    async remove(cid) { const db = await open(); if (!db) mem.delete(cid); else await tx('readwrite', s => { s.delete(cid); }); D.bus.emit('outbox'); },
     async counts() {
       const l = await all(), c = { pending: 0, syncing: 0, synced: 0, duplicate: 0, rejected: 0, total: l.length };
       l.forEach(i => { c[i.status] = (c[i.status] || 0) + 1; });

@@ -1,0 +1,279 @@
+diff --git a/web/public/js/adapters/local.js b/web/public/js/adapters/local.js
+index 3222953..c4a767f 100644
+--- a/web/public/js/adapters/local.js
++++ b/web/public/js/adapters/local.js
+@@ -171,7 +171,7 @@
+         if (!r.ok) { results.push({ cid: it.cid, status: 'invalid', errors: r.errors }); continue; }
+         const ex = idx.get(r.value.idNo);
+         if (ex) { results.push(ex.cid && ex.cid === it.cid ? { cid: it.cid, status: 'ok', replayed: true } : { cid: it.cid, status: 'duplicate', existing: { wardCode: ex.wardCode, regDate: ex.regDate, source: ex.source, linked: !!ex.uid } }); continue; }
+-        const m = { id: h53(r.value.idNo), cid: it.cid, ...r.value, source: meta.source || 'admin', registrar: reg, batchId: meta.batchId || null, sheetNo: it.sheetNo || meta.sheetNo || null, status: 'active', uid: null, createdAt: Date.now() };
++        const m = { id: h53(r.value.idNo), cid: it.cid, ...r.value, source: meta.source || 'admin', registrar: reg, batchId: meta.batchId || null, sheetNo: it.sheetNo || meta.sheetNo || null, rowNo: it.rowNo || null, status: 'active', uid: null, createdAt: Date.now() };
+         M.push(m); added.push(m); idx.set(m.idNo, m); ok++; results.push({ cid: it.cid, status: 'ok', warnings: r.warnings });
+       }
+       persist(); if (ok) { audit('members.registerBatch', meta.batchId || ('sheet ' + (meta.sheetNo || ''))); D.bus.emit('data'); }
+diff --git a/web/public/js/outbox.js b/web/public/js/outbox.js
+index 85bff67..5fd8d82 100644
+--- a/web/public/js/outbox.js
++++ b/web/public/js/outbox.js
+@@ -34,12 +34,13 @@
+   const Outbox = {
+     async add(items, meta) {
+       const now = Date.now();
+-      const rows = items.map(it => ({ cid: it.cid || D.uuid(), payload: it, meta, status: 'pending', attempts: 0, nextAt: 0, ts: now, label: `${it.otherNames || ''} ${it.surname || ''}`.trim(), idMask: '*****' + String(it.idNo || '').slice(-3) }));
++      const rows = items.map(it => ({ cid: it.cid || D.uuid(), payload: it, meta, status: 'pending', attempts: 0, nextAt: 0, ts: now, label: `${it.otherNames || ''} ${it.surname || ''}`.trim(), ref: it.sheetNo ? `sheet ${it.sheetNo}${it.rowNo ? ' row ' + it.rowNo : ''}` : '', idMask: '*****' + String(it.idNo || '').slice(-3) }));
+       rows.forEach(r => { r.payload.cid = r.cid; });
+       await put(rows);
+       D.bus.emit('outbox'); Outbox.kick(); return rows.length;
+     },
+     list: all,
++    async remove(cid) { const db = await open(); if (!db) mem.delete(cid); else await tx('readwrite', s => { s.delete(cid); }); D.bus.emit('outbox'); },
+     async counts() {
+       const l = await all(), c = { pending: 0, syncing: 0, synced: 0, duplicate: 0, rejected: 0, total: l.length };
+       l.forEach(i => { c[i.status] = (c[i.status] || 0) + 1; });
+diff --git a/web/public/js/ui-admin.js b/web/public/js/ui-admin.js
+index 3844b91..5d643a5 100644
+--- a/web/public/js/ui-admin.js
++++ b/web/public/js/ui-admin.js
+@@ -1,4 +1,4 @@
+-/* Admin views: KPI dashboard, paper-form register sheet (offline-first), members list. */
++/* Admin views: KPI dashboard, single-entry member registration (offline-first), members list. */
+ (function () {
+   const D = window.DCP, $ = D.$, $$ = D.$$, esc = D.esc, fmt = D.fmt, V = window.DCPShared.validate;
+   const shown = {};
+@@ -37,45 +37,88 @@
+   D.act('quar', async el => { if (!confirm('Quarantine this batch? It will be hidden from all counts (not deleted).')) return; const r = await D.backend.quarantine(el.dataset.id); D.toast(`${r.changed} records quarantined`); D.render(); });
+   D.act('restore', async el => { const r = await D.backend.quarantine(el.dataset.id, true); D.toast(`${r.changed} records restored`); D.render(); });
+ 
+-  /* ---------------- Register sheet (mirrors the paper form) ---------------- */
+-  const ROWS = 18; let sheetNo = 1;
++  /* ---------------- Register members: one-at-a-time entry ----------------
++   * Defaults (date, ward, village, sheet no., row no.) carry over to every record. Each saved member goes
++   * straight into the offline outbox (already per-record, idempotent by cid). Enter on the last field saves,
++   * clears the form and returns focus to ID NO. The ID is never checked against the server while typing. */
++  const ROWS = 18;                       // rows on one paper sheet: after row 18 we move to the next sheet
++  const RD = { regDate: '', dateTouched: false, wardCode: '', village: '', sheetNo: 1, rowNo: 1, batchId: '', seen: new Map(), fix: null, busy: false };
+   const geo = () => D.geo;
+-  function rowHTML(i, d) {
+-    const w = d.wardCode ? geo().ward(d.wardCode) : null;
+-    return `<tr data-i="${i}"><td class="no">${i + 1}</td>
+-      <td data-l="ID NO"><input data-f="idNo" inputmode="numeric" maxlength="9" autocomplete="off" aria-label="ID number row ${i + 1}"></td>
+-      <td data-l="SURNAME"><input data-f="surname" autocomplete="off" style="text-transform:uppercase"></td>
+-      <td data-l="OTHER NAMES"><input data-f="otherNames" autocomplete="off" style="text-transform:uppercase"></td>
+-      <td data-l="DOB" style="width:118px"><input data-f="dob" inputmode="numeric" placeholder="dd/mm/yyyy" maxlength="10" data-input="maskDob"></td>
+-      <td data-l="SEX" style="width:64px"><select data-f="sex"><option></option><option>M</option><option>F</option></select></td>
+-      <td class="auto" data-f-auto="reg">${esc(d.regDate)}</td>
+-      <td class="auto" data-f-auto="county">${w ? esc(geo().county(w.countyCode).name) : ''}</td>
+-      <td class="auto" data-f-auto="const">${w ? esc(geo().constituency(w.constCode).name) : ''}</td>
+-      <td data-l="WARD" style="min-width:140px"><select data-f="wardCode" data-change="rowWard"><option value="">${d.wardCode ? '' : '(set top ward)'}</option>${geo().wards().map(x => `<option value="${x.code}" ${x.code === d.wardCode ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></td>
+-      <td data-l="MOBILE NO" style="width:130px"><input data-f="phone" inputmode="tel" placeholder="07XX…" maxlength="14"></td>
+-      <td data-l="PWD" style="width:44px;text-align:center"><input data-f="pwd" type="checkbox" style="width:auto"></td></tr>
+-      <tr class="rm" data-m="${i}" style="display:none"><td colspan="12" class="rowmsg"></td></tr>`;
++  const FIELDS = ['idNo', 'surname', 'otherNames', 'dob', 'sex', 'pwd', 'phone', 'wardCode'];
++  const fld = f => $(`#re [data-f=${f}]`);
++  const gv = f => { const e = fld(f); return !e ? '' : e.type === 'checkbox' ? e.checked : e.value.trim(); };
++  const sv = (f, v) => { const e = fld(f); if (!e) return; if (e.type === 'checkbox') e.checked = !!v; else e.value = v || ''; };
++  const slot = f => f === 'ward' ? 'ward' : f;
++  function setErr(f, msg) {
++    const s = $(`[data-e="${slot(f)}"]`), el = f === 'ward' ? $('#t_ward') : f === 'regDate' ? $('#t_date') : fld(f);
++    if (s) s.textContent = msg || ''; if (el) el.classList.toggle('bad', !!msg);
+   }
+-  function topDefaults() { return { regDate: $('#t_date') ? $('#t_date').value : D.todayISO(), wardCode: $('#t_ward') ? $('#t_ward').value : '', village: $('#t_vil') ? $('#t_vil').value : '' }; }
+-  function sheetHTML(d) {
+-    const w = d.wardCode ? geo().ward(d.wardCode) : null;
+-    return `<div class="card"><div class="g4" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))"><div><label class="f" style="margin-top:0">Registration date (auto)</label><input type="date" id="t_date" value="${d.regDate}" data-change="topChange"></div>
+-      <div><label class="f" style="margin-top:0">County / Constituency</label><input id="t_cc" disabled value="${esc(geo().scopeName())}"></div>
+-      <div><label class="f" style="margin-top:0">Default ward</label><select id="t_ward" data-change="topChange"><option value="">Select ward</option>${geo().wards().map(x => `<option value="${x.code}" ${x.code === d.wardCode ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></div>
+-      <div><label class="f" style="margin-top:0">Village / estate</label><select id="t_vil">${(w ? w.villages : []).length ? '<option value="">(none)</option>' + w.villages.map(v => `<option ${d.village === v ? 'selected' : ''}>${esc(v)}</option>`).join('') : '<option value="">Pick a ward first</option>'}</select></div>
+-      <div><label class="f" style="margin-top:0">Sheet no.</label><input id="t_sheet" type="number" min="1" value="${sheetNo}"></div></div></div>
+-      <div class="card mt tw" id="sheetwrap"><table class="sheet" id="sheet"><thead><tr><th>NO</th><th>ID NO</th><th>SURNAME</th><th>OTHER NAMES</th><th>DOB</th><th>SEX</th><th>REG DATE</th><th>COUNTY</th><th>CONSTITUENCY</th><th>WARD</th><th>MOBILE NO</th><th>PWD</th></tr></thead>
+-      <tbody>${Array.from({ length: ROWS }, (_, i) => rowHTML(i, d)).join('')}</tbody></table></div>
+-      <div class="row mt"><button class="btn pri big" data-act="saveSheet">💾 Save sheet</button><button class="btn" data-act="clearSheet">Clear sheet</button>${D.config.mode === 'demo' ? '<button class="btn" data-act="toggleOffline" id="offbtn">' + (D.state.forceOffline ? '📶 Go back online' : '✈️ Simulate offline') + '</button>' : ''}<span class="mut sm">Tip: press Enter to jump to the next field. Date auto-formats as you type.</span></div>
++  const clearErrs = () => $$('[data-e]').forEach(s => setErr(s.dataset.e, ''));
++  const wardOpts = sel => geo().wards().map(x => `<option value="${x.code}" ${x.code === sel ? 'selected' : ''}>${esc(x.name)}</option>`).join('');
++  const villOpts = (w, sel) => w && w.villages.length ? '<option value="">(none)</option>' + w.villages.map(v => `<option ${sel === v ? 'selected' : ''}>${esc(v)}</option>`).join('') : '<option value="">Pick a ward first</option>';
++
++  function syncDefaults() {
++    const t = id => { const e = $('#' + id); return e ? e.value : ''; };
++    if (!$('#t_date')) return;
++    RD.regDate = t('t_date') || D.todayISO(); RD.dateTouched = RD.regDate !== D.todayISO();
++    RD.wardCode = t('t_ward'); RD.village = t('t_vil');
++    const sn = Math.max(1, Math.floor(+t('t_sheet')) || 1), rn = Math.min(ROWS, Math.max(1, Math.floor(+t('t_row')) || 1));
++    if (sn !== RD.sheetNo) RD.batchId = '';
++    RD.sheetNo = sn; RD.rowNo = rn;
++  }
++  const defaults = () => ({ regDate: RD.regDate, wardCode: RD.wardCode, village: RD.village });
++  function recNow() {
++    return { idNo: gv('idNo'), surname: gv('surname'), otherNames: gv('otherNames'), dob: gv('dob'), sex: gv('sex'), phone: gv('phone'), pwd: gv('pwd'),
++      wardCode: gv('wardCode') || RD.wardCode, village: RD.village, regDate: RD.regDate, sheetNo: RD.sheetNo, rowNo: RD.rowNo };
++  }
++  function check(rec) {
++    const r = V.validateMember(rec, { geo: geo(), defaults: defaults(), requirePhone: false });
++    const errs = r.errors.map(e => e.f === 'ward' && !rec.wardCode ? { f: 'ward', m: 'Pick the default ward first' } : e);
++    const nid = V.normId(rec.idNo).value, at = nid && RD.seen.get(nid);
++    if (at) errs.push({ f: 'idNo', m: `This ID was already entered on this device (${at})` });
++    return { r, errs };
++  }
++  function refreshCtx() {
++    const w = RD.wardCode ? geo().ward(RD.wardCode) : null;
++    const c = $('#re_ctx'); if (c) c.textContent = `Saving to: ${w ? w.name : 'no ward yet'}${RD.village ? ' · ' + RD.village : ''} · ${RD.regDate}`;
++    const p = $('#re_pos'); if (p) p.textContent = `Sheet ${RD.sheetNo} · row ${RD.rowNo} of ${ROWS}`;
++  }
++  function entryHTML() {
++    const w = RD.wardCode ? geo().ward(RD.wardCode) : null, mt = 'style="margin-top:0"';
++    const txt = (f, label, extra) => `<div><label class="f" ${mt}>${label}</label><input data-f="${f}" data-change="fieldCheck" autocomplete="off" enterkeyhint="next" ${extra || ''}><div class="rowmsg" data-e="${f}"></div></div>`;
++    return `<div class="card"><div class="g4" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr))">
++      <div><label class="f" ${mt}>Registration date</label><input type="date" id="t_date" value="${RD.regDate}" data-change="topChange"><div class="rowmsg" data-e="regDate"></div></div>
++      <div><label class="f" ${mt}>County / Constituency</label><input id="t_cc" disabled value="${esc(geo().scopeName())}"></div>
++      <div><label class="f" ${mt}>Default ward</label><select id="t_ward" data-change="topChange"><option value="">Select ward</option>${wardOpts(RD.wardCode)}</select><div class="rowmsg" data-e="ward"></div></div>
++      <div><label class="f" ${mt}>Village / estate</label><select id="t_vil" data-change="topChange">${villOpts(w, RD.village)}</select></div>
++      <div><label class="f" ${mt}>Sheet no.</label><input id="t_sheet" type="number" min="1" inputmode="numeric" value="${RD.sheetNo}" data-change="topChange"></div>
++      <div><label class="f" ${mt}>Next row no.</label><input id="t_row" type="number" min="1" max="${ROWS}" inputmode="numeric" value="${RD.rowNo}" data-change="topChange"></div></div></div>
++      <div class="card mt" id="re">
++        <div class="row between"><h3>New member</h3><span class="pill info" id="re_pos"></span></div>
++        <div class="g2 mt">
++          ${txt('idNo', 'ID NO', 'inputmode="numeric" maxlength="9" aria-label="ID number"')}
++          ${txt('surname', 'SURNAME', 'style="text-transform:uppercase"')}
++          ${txt('otherNames', 'OTHER NAMES', 'style="text-transform:uppercase"')}
++          ${txt('dob', 'DATE OF BIRTH', 'inputmode="numeric" placeholder="dd/mm/yyyy" maxlength="10" data-input="maskDob"')}
++          <div><label class="f" ${mt}>SEX</label><select data-f="sex" data-change="fieldCheck"><option value=""></option><option>M</option><option>F</option></select><div class="rowmsg" data-e="sex"></div></div>
++          <div><label class="f" ${mt}>PWD</label><label class="row" style="gap:8px;padding:9px 0"><input data-f="pwd" type="checkbox" style="width:auto"> Person with disability <span class="mut sm">(Tab to reach)</span></label></div>
++          ${txt('phone', 'MOBILE NO', 'inputmode="tel" placeholder="07XX…" maxlength="14" enterkeyhint="done"')}
++        </div>
++        <details class="mt" id="re_ward"><summary class="sm mut" style="cursor:pointer">Different ward for this member?</summary>
++          <select data-f="wardCode" data-skip="1" data-change="fieldCheck" class="mt"><option value="">Same as default ward</option>${wardOpts('')}</select></details>
++        <div class="note mt" id="re_note" style="display:none"></div>
++        <div class="row mt"><button class="btn pri big" id="re_save" data-act="saveMember">💾 Save member</button><button class="btn" data-act="clearEntry">Clear</button>${D.config.mode === 'demo' ? '<button class="btn" data-act="toggleOffline" id="offbtn">' + (D.state.forceOffline ? '📶 Go back online' : '✈️ Simulate offline') + '</button>' : ''}<span class="mut sm">Enter moves to the next field; Enter on Mobile saves and returns to ID NO.</span></div>
++      </div>
++      <div class="card mt"><div class="mut sm" id="re_ctx"></div></div>
+       <div class="card mt" id="obx"></div>`;
+   }
+   async function obxHTML() {
+     const el = $('#obx'); if (!el) return;
+     const l = (await D.outbox.list()).sort((a, b) => b.ts - a.ts), c = await D.outbox.counts();
+     const pill = i => ({ pending: '<span class="pill warn">waiting to send</span>', syncing: '<span class="pill info">sending…</span>', synced: '<span class="pill ok">saved ✓</span>', duplicate: '<span class="pill info">already on file</span>', rejected: '<span class="pill bad">fix needed</span>' }[i.status]);
+-    el.innerHTML = `<div class="row between"><h3>Saved on this device → server</h3><div class="row"><span class="pill ok">${c.synced} saved</span><span class="pill warn">${c.pending + c.syncing} waiting</span><span class="pill info">${c.duplicate} on file</span><span class="pill bad">${c.rejected} fix</span></div></div>
++    el.innerHTML = `<div class="row between"><h3>Recent entries · saved on this device → server</h3><div class="row"><span class="pill ok">${c.synced} saved</span><span class="pill warn">${c.pending + c.syncing} waiting</span><span class="pill info">${c.duplicate} on file</span><span class="pill bad">${c.rejected} fix</span></div></div>
+       ${!D.net.online() ? '<div class="note r mt">Offline: entries are stored safely on this device and will upload automatically when you are back online. Do not clear browser data.</div>' : ''}
+-      <div class="mt" style="max-height:260px;overflow:auto">${l.slice(0, 40).map(i => `<div class="rank" style="grid-template-columns:1fr auto"><span>${esc(i.label || 'Record')} <span class="mut sm">${esc(i.idMask)}</span>${i.result && i.result.errors ? `<div class="rowmsg">${esc(i.result.errors.map(e => e.m).join('; '))}</div>` : ''}${i.status === 'duplicate' ? '<div class="mut sm">This ID is already registered, so nothing changed.</div>' : ''}</span>${pill(i)}</div>`).join('') || '<p class="mut">Nothing saved yet.</p>'}</div>
++      <div class="mt" style="max-height:300px;overflow:auto">${l.slice(0, 40).map(i => `<div class="rank" style="grid-template-columns:1fr auto"><span>${esc(i.label || 'Record')} <span class="mut sm">${esc(i.idMask)}${i.ref ? ' · ' + esc(i.ref) : ''}</span>${i.result && i.result.errors ? `<div class="rowmsg">${esc(i.result.errors.map(e => e.m).join('; '))}</div>` : ''}${i.status === 'duplicate' ? '<div class="mut sm">This ID is already registered, so nothing changed.</div>' : ''}</span><span class="row" style="gap:6px">${i.status === 'rejected' && i.payload && i.payload.idNo ? `<button class="btn xs" data-act="fixItem" data-cid="${esc(i.cid)}">Fix</button>` : ''}${pill(i)}</span></div>`).join('') || '<p class="mut">Nothing saved yet.</p>'}</div>
+       <div class="row mt"><button class="btn xs" data-act="syncNow">Sync now</button><button class="btn xs" data-act="clearDone">Clear finished</button></div>`;
+   }
+   D.bus.on('outbox', () => { if (D.curPath === '/admin/register') obxHTML(); });
+@@ -83,54 +126,78 @@
+   D.view('/admin/register', {
+     render() {
+       const g = D.needAdmin('register'); if (g) return g;
+-      const d = { regDate: D.todayISO(), wardCode: D.state.filters.ward || '', village: '' };
+-      return `<h2 style="margin-top:16px">Register members <span class="mut sm">(same layout as the paper form)</span></h2>${D.flagBanner()}${nav()}<div id="sv">${sheetHTML(d)}</div>`;
++      if (!RD.dateTouched) RD.regDate = D.todayISO();
++      if (!RD.wardCode) RD.wardCode = D.state.filters.ward || '';
++      return `<h2 style="margin-top:16px">Register members <span class="mut sm">(one member at a time)</span></h2>${D.flagBanner()}${nav()}<div id="sv">${entryHTML()}</div>`;
+     },
+-    mount(main) { if (D.can('register')) { obxHTML(); const t = $('input[data-f=idNo]', main); t && t.focus({ preventScroll: true }); } }
++    mount(main) { if (D.can('register')) { obxHTML(); refreshCtx(); const t = $('input[data-f=idNo]', main); t && t.focus({ preventScroll: true }); } }
+   });
+   D.act('topChange', el => {
+-    const d = topDefaults(), w = d.wardCode ? geo().ward(d.wardCode) : null;
+-    if (el.id === 't_ward') $('#t_vil').innerHTML = w && w.villages.length ? '<option value="">(none)</option>' + w.villages.map(v => `<option>${esc(v)}</option>`).join('') : '<option value="">Pick a ward first</option>';
+-    $$('#sheet tbody tr[data-i]').forEach(tr => {
+-      const ws = $('[data-f=wardCode]', tr); if (el.id === 't_ward' && !ws.dataset.touched) ws.value = d.wardCode;
+-      setAuto(tr); $('[data-f-auto=reg]', tr).textContent = d.regDate;
+-      if (ws.options[0]) ws.options[0].textContent = d.wardCode ? '' : '(set top ward)';
+-    });
++    const prev = RD.wardCode; syncDefaults();
++    if (el.id === 't_ward' && RD.wardCode !== prev) { const w = RD.wardCode ? geo().ward(RD.wardCode) : null; $('#t_vil').innerHTML = villOpts(w, ''); RD.village = ''; setErr('ward', ''); }
++    refreshCtx();
++  });
++  D.act('fieldCheck', el => {         // inline per-field validation with the shared validator (client only, no server lookup)
++    const f = el.dataset.f; if (el.type !== 'checkbox' && !el.value.trim()) return setErr(f === 'wardCode' ? 'ward' : f, '');
++    syncDefaults(); const { errs } = check(recNow()), key = f === 'wardCode' ? 'ward' : f;
++    const m = errs.filter(e => e.f === key).map(e => e.m).join(' · '); setErr(key, m);
++  });
++  document.addEventListener('input', e => { const el = e.target; if (el && el.dataset && el.dataset.f && el.closest && el.closest('#re')) setErr(el.dataset.f === 'wardCode' ? 'ward' : el.dataset.f, ''); });
++  const blank = () => { FIELDS.forEach(f => sv(f, f === 'pwd' ? false : '')); clearErrs(); };
++  const note = (html, cls) => { const n = $('#re_note'); if (!n) return; n.className = 'note mt ' + (cls || ''); n.style.display = html ? '' : 'none'; n.innerHTML = html || ''; };
++  const putPos = () => { const s = $('#t_sheet'), r = $('#t_row'); if (s) s.value = RD.sheetNo; if (r) r.value = RD.rowNo; refreshCtx(); };
++  D.act('clearEntry', () => {
++    blank(); note('');
++    if (RD.fix) { RD.sheetNo = RD.fix.sheet; RD.rowNo = RD.fix.row; RD.fix = null; RD.batchId = ''; putPos(); }
++    const t = fld('idNo'); t && t.focus();
+   });
+-  function setAuto(tr) { const w = geo().ward($('[data-f=wardCode]', tr).value); $('[data-f-auto=county]', tr).textContent = w ? geo().county(w.countyCode).name : ''; $('[data-f-auto=const]', tr).textContent = w ? geo().constituency(w.constCode).name : ''; }
+-  D.act('rowWard', el => { el.dataset.touched = '1'; setAuto(el.closest('tr')); });
+-  D.act('clearSheet', () => { if ($$('#sheet input[data-f]').some(i => i.value) && !confirm('Clear all rows on this sheet?')) return; $$('#sheet [data-f]').forEach(e => { if (e.type === 'checkbox') e.checked = false; else if (e.dataset.f !== 'wardCode') e.value = ''; }); $$('#sheet tr').forEach(t => { t.classList.remove('err', 'okr', 'wrn'); }); $$('#sheet tr.rm').forEach(t => { t.style.display = 'none'; }); });
+   D.act('toggleOffline', () => { D.state.forceOffline = !D.state.forceOffline; D.bus.emit('net'); if (!D.state.forceOffline) D.outbox.kick(); D.toast(D.state.forceOffline ? 'Simulating no internet: entries will queue' : 'Back online'); });
+   document.addEventListener('keydown', e => {
+-    if (e.key !== 'Enter' || !e.target.closest || !e.target.closest('#sheet')) return;
+-    const f = $$('#sheet [data-f]:not([type=checkbox])'), i = f.indexOf(e.target); if (i < 0) return; e.preventDefault();
++    if (e.key !== 'Enter' || e.isComposing || !e.target.closest || !e.target.closest('#re') || !e.target.dataset.f) return;
++    if (e.target.tagName === 'BUTTON') return;
++    const f = $$('#re [data-f]:not([type=checkbox]):not([data-skip])'), i = f.indexOf(e.target); if (i < 0) return; e.preventDefault();
++    if (i === f.length - 1) return D.actions.saveMember();
+     const n = f[i + 1]; if (n) { n.focus(); if (n.select) n.select(); }
+   });
+-  D.act('saveSheet', async () => {
+-    const d = topDefaults(); sheetNo = +$('#t_sheet').value || 1;
+-    const items = [], seen = new Set(); let bad = 0;
+-    $$('#sheet tbody tr[data-i]').forEach(tr => {
+-      const g = f => { const e = $(`[data-f=${f}]`, tr); return e.type === 'checkbox' ? e.checked : e.value.trim(); };
+-      const rec = { idNo: g('idNo'), surname: g('surname'), otherNames: g('otherNames'), dob: g('dob'), sex: g('sex'), phone: g('phone'), pwd: g('pwd'), wardCode: g('wardCode') || d.wardCode, village: d.village, regDate: d.regDate, sheetNo };
+-      const msg = $(`tr[data-m="${tr.dataset.i}"]`), mc = msg.firstElementChild;
+-      tr.classList.remove('err', 'okr', 'wrn'); msg.style.display = 'none'; $$('[data-f]', tr).forEach(x => x.classList.remove('bad'));
+-      if (!(rec.idNo || rec.surname || rec.otherNames || rec.dob || rec.phone)) return;
+-      const r = V.validateMember(rec, { geo: geo(), defaults: d, requirePhone: false });
+-      const nid = V.normId(rec.idNo).value; const dup = nid && seen.has(nid); if (nid) seen.add(nid);
+-      if (!r.ok || dup) {
+-        bad++; tr.classList.add('err'); const errs = r.errors.slice(); if (dup) errs.push({ f: 'idNo', m: 'Same ID appears twice on this sheet' });
+-        errs.forEach(x => { const el = $(`[data-f=${x.f === 'ward' ? 'wardCode' : x.f}]`, tr); el && el.classList.add('bad'); });
+-        mc.textContent = errs.map(x => x.m).join(' · '); msg.style.display = 'table-row'; return;
++  D.act('saveMember', async () => {
++    if (RD.busy || !$('#re')) return; RD.busy = true; const btn = $('#re_save'); if (btn) btn.disabled = true;
++    try {
++      syncDefaults(); clearErrs(); note('');
++      const rec = recNow();
++      if (!(rec.idNo || rec.surname || rec.otherNames || rec.dob || rec.phone)) { D.toast('Fill in the member first', true); return; }
++      const { r, errs } = check(rec);
++      if (errs.length) {
++        const by = {}; errs.forEach(x => { by[x.f] = (by[x.f] ? by[x.f] + ' · ' : '') + x.m; }); Object.keys(by).forEach(k => setErr(k, by[k]));
++        const first = FIELDS.find(f => by[f === 'wardCode' ? 'ward' : f] && f !== 'wardCode') || null;
++        const el = first ? fld(first) : by.ward ? $('#t_ward') : by.regDate ? $('#t_date') : null; el && el.focus();
++        D.toast(`Fix ${Object.keys(by).length} field${Object.keys(by).length > 1 ? 's' : ''} first`, true); return;
+       }
+-      if (r.warnings.some(w => w.c !== 'phone_missing')) { tr.classList.add('wrn'); mc.style.color = 'var(--y)'; mc.textContent = r.warnings.filter(w => w.c !== 'phone_missing').map(w => w.m).join(' · '); msg.style.display = 'table-row'; }
+-      items.push({ rec, tr });
+-    });
+-    if (!items.length) return D.toast(bad ? `Fix ${bad} highlighted row${bad > 1 ? 's' : ''} first` : 'Nothing to save yet', true);
+-    const batchId = 'SH' + Date.now().toString(36).toUpperCase();
+-    await D.outbox.add(items.map(x => x.rec), { source: 'admin', batchId, sheetNo, defaults: { regDate: d.regDate, wardCode: d.wardCode, village: d.village } });
+-    items.forEach(({ tr }) => { $$('[data-f]', tr).forEach(e => { if (e.type === 'checkbox') e.checked = false; else if (e.dataset.f !== 'wardCode') e.value = ''; }); tr.classList.remove('wrn'); tr.classList.add('okr'); const m = $(`tr[data-m="${tr.dataset.i}"]`); m.style.display = 'none'; setTimeout(() => tr.classList.remove('okr'), 1800); });
+-    D.toast(`${items.length} record${items.length > 1 ? 's' : ''} saved on this device${D.net.online() ? ' and sending' : ': will send when online'}${bad ? ` · ${bad} need fixing` : ''}`);
+-    if (!bad) { sheetNo++; $('#t_sheet').value = sheetNo; $('input[data-f=idNo]').focus(); }
++      if (!RD.batchId) RD.batchId = 'SH' + Date.now().toString(36).toUpperCase();
++      const d = defaults();
++      await D.outbox.add([rec], { source: 'admin', batchId: RD.batchId, sheetNo: RD.sheetNo, defaults: d });
++      const at = `sheet ${RD.sheetNo} row ${RD.rowNo}`; RD.seen.set(V.normId(rec.idNo).value, at);
++      const warns = r.warnings.filter(w => w.c !== 'phone_missing').map(w => w.m);
++      let msg = `Saved ✓ ${at}`;
++      if (RD.fix) { RD.sheetNo = RD.fix.sheet; RD.rowNo = RD.fix.row; RD.fix = null; RD.batchId = ''; }
++      else if (RD.rowNo >= ROWS) { RD.sheetNo++; RD.rowNo = 1; RD.batchId = ''; msg += ` · sheet full, now on sheet ${RD.sheetNo}`; }
++      else RD.rowNo++;
++      blank(); putPos();
++      note(warns.length ? esc(warns.join(' · ')) : '', 'y');
++      D.toast(msg + (D.net.online() ? '' : ' · will send when online'));
++      const t = fld('idNo'); t && t.focus();
++    } finally { RD.busy = false; const b = $('#re_save'); if (b) b.disabled = false; }
++  });
++  D.act('fixItem', async el => {       // load a rejected entry back into the form so it can be corrected and re-saved
++    const it = (await D.outbox.list()).find(x => x.cid === el.dataset.cid); if (!it || !it.payload || !it.payload.idNo) return;
++    if (FIELDS.some(f => f !== 'wardCode' && gv(f)) && !confirm('Replace what you are typing with this entry?')) return;
++    const p = it.payload; if (!RD.fix) RD.fix = { sheet: RD.sheetNo, row: RD.rowNo };
++    await D.outbox.remove(it.cid); RD.seen.delete(V.normId(p.idNo).value);
++    blank(); ['idNo', 'surname', 'otherNames', 'dob', 'sex', 'phone', 'pwd'].forEach(f => sv(f, p[f]));
++    if (p.wardCode && p.wardCode !== RD.wardCode) { sv('wardCode', p.wardCode); const dt = $('#re_ward'); if (dt) dt.open = true; }
++    if (p.sheetNo) RD.sheetNo = p.sheetNo; if (p.rowNo) RD.rowNo = Math.min(ROWS, p.rowNo); RD.batchId = ''; putPos();
++    const errs = it.result && it.result.errors ? it.result.errors.map(x => x.m).join('; ') : '';
++    note(`Fixing ${esc(it.label || 'entry')}${errs ? ': ' + esc(errs) : ''}. Save to resend, or Clear to cancel.`, 'r');
++    const t = fld('idNo'); t && t.focus();
+   });
+ 
+   /* ---------------- Members list ---------------- */

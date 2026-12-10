@@ -171,7 +171,7 @@
         if (!r.ok) { results.push({ cid: it.cid, status: 'invalid', errors: r.errors }); continue; }
         const ex = idx.get(r.value.idNo);
         if (ex) { results.push(ex.cid && ex.cid === it.cid ? { cid: it.cid, status: 'ok', replayed: true } : { cid: it.cid, status: 'duplicate', existing: { wardCode: ex.wardCode, regDate: ex.regDate, source: ex.source, linked: !!ex.uid } }); continue; }
-        const m = { id: h53(r.value.idNo), cid: it.cid, ...r.value, source: meta.source || 'admin', registrar: reg, batchId: meta.batchId || null, sheetNo: it.sheetNo || meta.sheetNo || null, status: 'active', uid: null, createdAt: Date.now() };
+        const m = { id: h53(r.value.idNo), cid: it.cid, ...r.value, source: meta.source || 'admin', registrar: reg, batchId: meta.batchId || null, sheetNo: it.sheetNo || meta.sheetNo || null, rowNo: it.rowNo || null, status: 'active', uid: null, createdAt: Date.now() };
         M.push(m); added.push(m); idx.set(m.idNo, m); ok++; results.push({ cid: it.cid, status: 'ok', warnings: r.warnings });
       }
       persist(); if (ok) { audit('members.registerBatch', meta.batchId || ('sheet ' + (meta.sheetNo || ''))); D.bus.emit('data'); }
