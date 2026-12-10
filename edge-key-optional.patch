@@ -1,0 +1,23 @@
+diff --git a/functions/.env.example b/functions/.env.example
+index 7914beb..191e746 100644
+--- a/functions/.env.example
++++ b/functions/.env.example
+@@ -1,3 +1,5 @@
+ # Copy to .env.<projectId> (e.g. .env.dcp-prod). Not secret values: those go in Secret Manager.
+ RTDB_URL=https://YOUR-PROJECT-default-rtdb.europe-west1.firebasedatabase.app
+ FUNCTIONS_REGION=africa-south1
++# Set to true ONLY after Cloudflare is in front and sends the X-Edge-Key header (see cloudflare/README.md)
++EDGE_REQUIRED=false
+diff --git a/functions/src/router.js b/functions/src/router.js
+index ece9839..478c18d 100644
+--- a/functions/src/router.js
++++ b/functions/src/router.js
+@@ -59,7 +59,7 @@ async function handle(req, res) {
+   const key = `${req.method} ${path}`;
+   const ctx = { ref, route: key, ip: req.headers['cf-connecting-ip'] || req.ip || '', user: null, flags: null };
+   try {
+-    if (process.env.FUNCTIONS_EMULATOR !== 'true') {
++    if (process.env.FUNCTIONS_EMULATOR !== 'true' && process.env.EDGE_REQUIRED === 'true') {
+       const ek = secrets.EDGE_KEY.value();
+       if (ek && req.headers['x-edge-key'] !== ek) throw new AppError(403, 'EDGE_ONLY', 'Direct access is not allowed');
+     }

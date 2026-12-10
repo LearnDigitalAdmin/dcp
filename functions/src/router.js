@@ -59,7 +59,7 @@ async function handle(req, res) {
   const key = `${req.method} ${path}`;
   const ctx = { ref, route: key, ip: req.headers['cf-connecting-ip'] || req.ip || '', user: null, flags: null };
   try {
-    if (process.env.FUNCTIONS_EMULATOR !== 'true') {
+    if (process.env.FUNCTIONS_EMULATOR !== 'true' && process.env.EDGE_REQUIRED === 'true') {
       const ek = secrets.EDGE_KEY.value();
       if (ek && req.headers['x-edge-key'] !== ek) throw new AppError(403, 'EDGE_ONLY', 'Direct access is not allowed');
     }
