@@ -2,6 +2,18 @@
 (function () {
   const D = window.DCP = window.DCP || {};
   const S = window.DCPShared;
+  /* Console logging for debugging flows. Always on, prefixed [DCP scope], timestamped from page load.
+   * Never pass personal values (ID, DOB, phone, tokens): log lengths / booleans instead.
+   * DCP.dumpLog() returns the last 300 lines as text: run  copy(DCP.dumpLog())  in the console to share them. */
+  const T0 = performance.now(); D.logBuf = [];
+  const mkLog = (level, css) => (scope, msg, data) => {
+    const t = ((performance.now() - T0) / 1000).toFixed(2) + 's';
+    try { D.logBuf.push(`${t} ${level.toUpperCase()} [${scope}] ${msg}${data === undefined ? '' : ' ' + (data instanceof Error ? (data.stack || data.message) : JSON.stringify(data))}`); if (D.logBuf.length > 300) D.logBuf.shift(); } catch (x) { /* unserialisable data: skip buffer */ }
+    const args = [`%c[DCP ${scope}]%c ${t} ${msg}`, css, 'color:inherit']; if (data !== undefined) args.push(data);
+    console[level](...args);
+  };
+  D.log = mkLog('log', 'color:#0a7;font-weight:bold'); D.warn = mkLog('warn', 'color:#c80;font-weight:bold'); D.err = mkLog('error', 'color:#d33;font-weight:bold');
+  D.dumpLog = () => D.logBuf.join('\n');
   D.$ = (s, r) => (r || document).querySelector(s);
   D.$$ = (s, r) => [...(r || document).querySelectorAll(s)];
   D.esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -43,7 +55,12 @@
     const el = e.target.closest('[data-act]');
     if (!el || el.disabled || el.classList.contains('dis')) return;
     const f = D.actions[el.dataset.act];
-    if (f) { if (el.tagName !== 'INPUT') e.preventDefault(); f(el, e); }
+    if (f) {
+      if (el.tagName !== 'INPUT') e.preventDefault();
+      D.log('act', el.dataset.act);
+      try { const r = f(el, e); if (r && typeof r.catch === 'function') r.catch(err => D.errRef(err, 'act:' + el.dataset.act)); }  // async handlers: a rejection used to vanish silently
+      catch (err) { D.errRef(err, 'act:' + el.dataset.act); }
+    }
   });
   document.addEventListener('change', e => { const el = e.target.closest('[data-change]'); if (el && D.actions[el.dataset.change]) D.actions[el.dataset.change](el, e); });
   document.addEventListener('input', e => { const el = e.target.closest('[data-input]'); if (el && D.actions[el.dataset.input]) D.actions[el.dataset.input](el, e); });
@@ -87,6 +104,7 @@
   /* errors: every failure gets a short Ref the admin can quote and root can search */
   D.errRef = (e, ctx) => {
     const ref = (e && e.ref) || Math.random().toString(16).slice(2, 10).toUpperCase();
+    D.err('error', `ref=${ref}${ctx ? ' ctx=' + ctx : ''} route=${D.curPath || '-'} code=${e && e.code || '-'} status=${e && e.status || '-'} :: ${e && e.message || e}`, e instanceof Error ? e : undefined);
     try { D.backend && D.backend.logError && D.backend.logError({ ref, route: D.curPath, message: String(e && e.message || e), ctx }); } catch (x) { /* ignore */ }
     return ref;
   };

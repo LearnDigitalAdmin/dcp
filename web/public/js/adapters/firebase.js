@@ -17,20 +17,24 @@
   const mkErr = (m, extra) => Object.assign(new Error(m), extra);
 
   async function api(path, body, o = {}) {
-    const method = o.method || 'POST', headers = { 'content-type': 'application/json' };
+    const method = o.method || 'POST', headers = { 'content-type': 'application/json' }, tag = `${method} ${path}`, t0 = performance.now();
     if (o.auth !== false) {
       const f = await sdk(), u = f.auth.currentUser;
-      if (!u) throw mkErr('Sign in required', { status: 401, code: 'UNAUTHENTICATED' });
+      if (!u) { D.warn('api', `${tag} blocked: no signed-in Firebase user`); throw mkErr('Sign in required', { status: 401, code: 'UNAUTHENTICATED' }); }
       headers.authorization = 'Bearer ' + await u.getIdToken();
     }
+    if (method === 'POST') D.log('api', `-> ${tag}`, { fields: Object.keys(body || {}), turnstile: body && 'turnstile' in body ? (body.turnstile ? `token(len ${body.turnstile.length})` : 'EMPTY') : 'n/a' });
     for (let i = 0; ; i++) {
       try {
         const r = await fetch(C.apiBase + path, { method, headers, body: method === 'POST' ? JSON.stringify(body || {}) : undefined });
-        const j = await r.json().catch(() => ({}));
-        if (!r.ok) throw mkErr((j.error && j.error.message) || 'Request failed', { status: r.status, code: j.error && j.error.code, ref: j.error && j.error.ref });
+        const j = await r.json().catch(x => { D.warn('api', `${tag} reply (HTTP ${r.status}) was not JSON; Cloudflare or Hosting may have answered instead of the function`, x); return {}; });
+        const ms = Math.round(performance.now() - t0), xref = r.headers.get('x-ref') || (j.error && j.error.ref) || '-';
+        if (!r.ok) { D.warn('api', `<- ${tag} HTTP ${r.status} in ${ms}ms ref=${xref}`, { code: j.error && j.error.code, message: j.error && j.error.message }); throw mkErr((j.error && j.error.message) || 'Request failed', { status: r.status, code: j.error && j.error.code, ref: j.error && j.error.ref }); }
+        if (method === 'POST') D.log('api', `<- ${tag} HTTP ${r.status} in ${ms}ms ref=${xref}`, j && j.status ? { status: j.status } : undefined);
         return j;
       } catch (e) {
         if (e.status) throw e;                               // server answered: do not blindly retry
+        D.err('api', `${tag} attempt ${i + 1} failed before any server answer (offline, DNS, CSP, extension or Cloudflare block)`, e);
         if (i >= (o.retries == null ? 2 : o.retries)) throw mkErr('No connection', { code: 'NETWORK' });
         await sleep(600 * Math.pow(2, i) + Math.random() * 400);
       }
@@ -38,20 +42,42 @@
   }
   function loadScript(src) { return new Promise((res, rej) => { if (document.querySelector(`script[src="${src}"]`)) return res(); const s = document.createElement('script'); s.src = src; s.async = true; s.onload = res; s.onerror = rej; document.head.appendChild(s); }); }
 
-  async function turnstileToken() {
-    if (!C.turnstileSiteKey) return '';
-    await loadScript('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit');
+  async function turnstileToken(why) {
+    if (!C.turnstileSiteKey) { D.log('turnstile', 'skipped: no site key configured'); return ''; }
+    const t0 = performance.now(), took = () => Math.round(performance.now() - t0) + 'ms';
+    D.log('turnstile', `start (${why || '?'}), host=${location.hostname}. If DevTools jumps to Sources here, that is Cloudflare's anti-debug 'debugger' trap, not DCP code`);
+    try { await loadScript('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'); }
+    catch (e) { D.err('turnstile', 'api.js failed to load (adblock, CSP or network)', e); throw mkErr('Check failed', { code: 'CAPTCHA', detail: 'script' }); }
+    if (!window.turnstile) { D.err('turnstile', 'api.js loaded but window.turnstile is missing'); throw mkErr('Check failed', { code: 'CAPTCHA', detail: 'no-global' }); }
     return new Promise((res, rej) => {
       const box = document.createElement('div'); document.body.appendChild(box);
-      window.turnstile.render(box, { sitekey: C.turnstileSiteKey, callback: t => { res(t); box.remove(); }, 'error-callback': () => { rej(mkErr('Check failed', { code: 'CAPTCHA' })); box.remove(); } });
+      let wid = null, done = false, timer = null;
+      // remove through the Turnstile API (not box.remove() alone), otherwise it later warns "Cannot find Widget"
+      const finish = (fn, v) => { if (done) return; done = true; clearTimeout(timer); try { if (wid != null) window.turnstile.remove(wid); } catch (x) { D.warn('turnstile', 'remove() failed', x); } box.remove(); fn(v); };
+      const arm = ms => { clearTimeout(timer); timer = setTimeout(() => { D.err('turnstile', `no token after ${ms / 1000}s (widget id=${wid}); rejecting instead of hanging on "Saving…" forever`); finish(rej, mkErr('Check timed out', { code: 'CAPTCHA_TIMEOUT' })); }, ms); };
+      arm(30000);
+      try {
+        wid = window.turnstile.render(box, {
+          sitekey: C.turnstileSiteKey,
+          callback: t => { D.log('turnstile', `token received after ${took()} (len ${t.length})`); finish(res, t); },
+          'error-callback': code => { D.err('turnstile', `error-callback code=${code} after ${took()} (110xxx = bad site key / hostname not allowed in the widget settings; 300xxx/600xxx = challenge failed; 4xxxxx = browser/config)`); finish(rej, mkErr('Check failed (' + code + ')', { code: 'CAPTCHA', detail: String(code) })); },
+          'expired-callback': () => D.warn('turnstile', 'token expired before use'),
+          'timeout-callback': () => D.warn('turnstile', 'interactive challenge timed out'),
+          'unsupported-callback': () => { D.err('turnstile', 'browser unsupported'); finish(rej, mkErr('Check failed', { code: 'CAPTCHA', detail: 'unsupported' })); },
+          'before-interactive-callback': () => { D.warn('turnstile', 'showing a visible challenge: the person must tick it (timer extended to 120s)'); arm(120000); },
+          'after-interactive-callback': () => { D.log('turnstile', 'visible challenge done'); arm(30000); }
+        });
+        D.log('turnstile', `widget rendered id=${wid}`);
+      } catch (e) { D.err('turnstile', 'render() threw', e); finish(rej, e); }
     });
   }
   async function refreshSession(forceToken) {
     const f = await sdk(), u = f.auth.currentUser;
-    if (!u) { D.state.session = null; D.bus.emit('session'); return null; }
+    if (!u) { D.log('session', 'no Firebase user'); D.state.session = null; D.bus.emit('session'); return null; }
     let t = await u.getIdTokenResult(!!forceToken);
-    if (!t.claims.role) { try { const c = await api('/auth/claim', {}); if (c.refresh) t = await u.getIdTokenResult(true); } catch (e) { /* plain member */ } }
+    if (!t.claims.role) { try { const c = await api('/auth/claim', {}); if (c.refresh) t = await u.getIdTokenResult(true); } catch (e) { D.log('session', `/auth/claim gave no role (${e.code || e.message}); treating as plain member`); } }
     D.state.session = { role: t.claims.role || 'member', uid: u.uid, email: u.email, name: u.displayName || u.email };
+    D.log('session', `signed in as role=${D.state.session.role}`);
     D.bus.emit('session'); return D.state.session;
   }
   const dayStr = k => `${k.slice(0, 4)}-${k.slice(4, 6)}-${k.slice(6)}`;
@@ -86,7 +112,7 @@
     async init() {
       D.initGeo(); const f = await sdk();
       f.au.onAuthStateChanged(f.auth, () => refreshSession());
-      try { const j = await api('/public/flags', null, { method: 'GET', auth: false }); D.state.flags = j.flags; } catch (e) { /* offline: keep defaults */ }
+      try { const j = await api('/public/flags', null, { method: 'GET', auth: false }); D.state.flags = j.flags; } catch (e) { D.warn('init', 'could not load flags; using defaults', e); }
     },
     session: () => D.state.session,
     async signInGoogle() {
@@ -113,8 +139,8 @@
       const t = setInterval(cb, 30000);
       return () => { off = true; clearInterval(t); if (un) un(); };
     },
-    async reconcile(p) { return api('/member/reconcile', { ...p, turnstile: await turnstileToken(), ref: sessionStorage.getItem('dcp.ref') || '' }); },
-    async selfRegister(rec, ref) { return api('/member/self-register', { ...rec, ref, consent: true, turnstile: await turnstileToken() }); },
+    async reconcile(p) { return api('/member/reconcile', { ...p, turnstile: await turnstileToken('reconcile'), ref: sessionStorage.getItem('dcp.ref') || '' }); },
+    async selfRegister(rec, ref) { return api('/member/self-register', { ...rec, ref, consent: true, turnstile: await turnstileToken('self-register') }); },
     async me() { const j = await api('/me', {}); return j.profile ? { ...j.profile, name: j.profile.dn, led: (j.ledger || []).map(l => ({ a: l.a, p: l.p, t: l.t, label: (window.DCPShared.points.ACTIONS[l.a] || {}).label || l.a })) } : null; },
     async checkin() { return api('/me/checkin', {}); },
     async registerBatch(items, meta) { return api('/admin/members/register-batch', { items, source: meta.source, batchId: meta.batchId, sheetNo: meta.sheetNo, defaults: meta.defaults }, { retries: 1 }); },

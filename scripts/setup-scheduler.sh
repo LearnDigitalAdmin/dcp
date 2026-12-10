@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Run AFTER `firebase deploy --only functions`. Creates Cloud Scheduler jobs in a supported region that ping the
-# private africa-south1 functions with an OIDC token. Idempotent (create or update).
+# private us-central1 functions with an OIDC token. Idempotent (create or update).
 set -euo pipefail
 PROJECT="${PROJECT:-dcpyouthke}"
-FN_REGION="${FN_REGION:-africa-south1}"
+FN_REGION="${FN_REGION:-us-central1}"
 SCHED_REGION="${SCHED_REGION:-us-central1}"
 SA="${SA:-296111850266-compute@developer.gserviceaccount.com}"
 TZ_NAME="Africa/Nairobi"

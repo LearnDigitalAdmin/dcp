@@ -50,9 +50,10 @@
     const s = D.state.session;
     if (!s) { J.step = 'signin'; return; }
     if (s.role !== 'member') { J.step = 'staff'; return; }
-    const me = await D.backend.me().catch(() => null);
-    if (me) { if (J.step === 'done') return; D.go('/me'); return; }
+    const me = await D.backend.me().catch(e => { D.warn('join', `me() failed (${e.code || e.message}); treating as not registered yet`); return null; });
+    if (me) { if (J.step === 'done') return; D.log('join', 'already a member, going to /me'); D.go('/me'); return; }
     if (!['id', 'form', 'done'].includes(J.step)) J.step = 'id';
+    D.log('join', `step=${J.step}`);
   }
   const stepper = n => `<div class="steps">${['Google', 'Your ID', 'Done'].map((t, i) => `<span class="${i + 1 === n ? 'on' : i + 1 < n ? 'done' : ''}">${i + 1}. ${t}</span>`).join('')}</div>`;
   function joinHTML() {
@@ -95,30 +96,40 @@
   D.act('doReconcile', async () => {
     J.idNo = val('j_id').trim(); J.dob = val('j_dob').trim(); J.msg = '';
     const id = V.normId(J.idNo).value, d = V.parseDob(J.dob);
-    if (!/^\d{7,8}$/.test(id)) { J.msg = 'ID number must be 7 or 8 digits.'; return D.render(); }
-    if (!d) { J.msg = 'Please enter your date of birth as dd/mm/yyyy.'; return D.render(); }
+    D.log('join', 'reconcile: submit', { idDigits: id.length, dobParsed: !!d });
+    if (!/^\d{7,8}$/.test(id)) { D.warn('join', 'reconcile: blocked locally, ID must be 7-8 digits'); J.msg = 'ID number must be 7 or 8 digits.'; return D.render(); }
+    if (!d) { D.warn('join', 'reconcile: blocked locally, DOB did not parse'); J.msg = 'Please enter your date of birth as dd/mm/yyyy.'; return D.render(); }
     J.busy = true; D.render();
+    const t0 = performance.now();
     try {
       const r = await D.backend.reconcile({ idNo: id, dob: d });
+      D.log('join', `reconcile: server status=${r.status} in ${Math.round(performance.now() - t0)}ms`);
       if (r.status === 'merged') { J.profile = r.profile; J.merged = true; J.step = 'done'; }
       else if (r.status === 'help') { J.msg = 'This ID needs help from a party officer. Please visit your ward office.'; }
       else { J.step = 'form'; J.rec = { idNo: id, dob: J.dob }; J.msg = ''; }
-    } catch (e) { J.msg = e.code === 'NETWORK' ? 'No connection. Please try again when you are online.' : (e.message || 'Something went wrong') + ' (Ref ' + D.errRef(e) + ')'; }
+    } catch (e) { const ref = D.errRef(e, 'reconcile'); J.msg = e.code === 'NETWORK' ? 'No connection. Please try again when you are online. (Ref ' + ref + ')' : (e.message || 'Something went wrong') + ' (Ref ' + ref + ')'; }
     J.busy = false; D.render();
   });
   D.act('doSelf', async () => {
-    const rec = { surname: val('f_surname'), otherNames: val('f_other'), idNo: val('f_id'), dob: val('f_dob'), sex: val('f_sex'), phone: val('f_phone'), wardCode: val('f_ward'), village: val('f_village'), pwd: D.$('#f_pwd').checked };
+    const pwdEl = D.$('#f_pwd'), consentEl = D.$('#f_consent');
+    if (!pwdEl || !consentEl) { D.err('join', 'self-register: form elements missing from the page', { pwd: !!pwdEl, consent: !!consentEl, step: J.step }); J.msg = 'The form did not load properly. Please refresh and try again.'; return D.render(); }
+    const rec = { surname: val('f_surname'), otherNames: val('f_other'), idNo: val('f_id'), dob: val('f_dob'), sex: val('f_sex'), phone: val('f_phone'), wardCode: val('f_ward'), village: val('f_village'), pwd: pwdEl.checked };
     J.rec = rec; J.errs = {}; J.msg = '';
-    if (!D.$('#f_consent').checked) { J.msg = 'Please tick the consent box to continue.'; return D.render(); }
+    D.log('join', 'self-register: submit', { filled: Object.fromEntries(Object.entries(rec).map(([k, v]) => [k, typeof v === 'boolean' ? v : !!v])), consent: consentEl.checked });
+    if (!consentEl.checked) { D.warn('join', 'self-register: blocked locally, consent box not ticked'); J.msg = 'Please tick the consent box to continue.'; return D.render(); }
     const r = V.validateMember(rec, { geo: D.geo, requirePhone: true });
-    if (!r.ok) { r.errors.forEach(e => { J.errs[e.f] = e.m; }); J.msg = 'Please fix the highlighted fields.'; return D.render(); }
+    if (!r.ok) { D.warn('join', 'self-register: blocked locally by validation', r.errors.map(e => `${e.f}: ${e.m}`)); r.errors.forEach(e => { J.errs[e.f] = e.m; }); J.msg = 'Please fix the highlighted fields.'; return D.render(); }
+    D.log('join', 'self-register: local validation passed, requesting Turnstile + sending');
     J.busy = true; D.render();
+    const t0 = performance.now();
     try {
       const out = await D.backend.selfRegister(rec, sessionStorage.getItem('dcp.ref') || '');
+      D.log('join', `self-register: server status=${out.status} in ${Math.round(performance.now() - t0)}ms`, out.status === 'invalid' ? out.errors : undefined);
       if (out.status === 'ok' || out.status === 'already') { J.profile = out.profile; J.merged = false; J.step = 'done'; }
       else if (out.status === 'help') J.msg = 'We could not complete this online. Please visit your ward office for help.';
       else if (out.status === 'invalid') { out.errors.forEach(e => { J.errs[e.f] = e.m; }); J.msg = 'Please fix the highlighted fields.'; }
-    } catch (e) { J.msg = e.code === 'NETWORK' ? 'No connection. Your details are still on this page: try again when online.' : (e.message || 'Error') + ' (Ref ' + D.errRef(e) + ')'; }
+      else { D.err('join', 'self-register: unexpected reply, nothing was saved', out); J.msg = 'Unexpected reply from the server. Please try again. (Ref ' + D.errRef(new Error('unexpected status ' + out.status), 'self-register') + ')'; }
+    } catch (e) { const ref = D.errRef(e, 'self-register'); J.msg = e.code === 'NETWORK' ? 'No connection. Your details are still on this page: try again when online. (Ref ' + ref + ')' : (e.message || 'Error') + ' (Ref ' + ref + ')'; }
     J.busy = false; D.render();
   });
   D.act('copyLink', el => { const l = el.dataset.l; (navigator.clipboard ? navigator.clipboard.writeText(l) : Promise.reject()).then(() => D.toast('Link copied. Share it!'), () => D.modal(`<h3>Your link</h3><input value="${esc(l)}" onfocus="this.select()">`)); });

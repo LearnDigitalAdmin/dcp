@@ -16,6 +16,7 @@ const { E } = require('../lib/errors');
 const { audit } = require('../lib/audit');
 const { enforce } = require('../lib/ratelimit');
 const { verifyTurnstile } = require('../lib/turnstile');
+const { tracer } = require('../lib/trace');
 const { requireRole, requireRecentAuth } = require('../lib/auth');
 
 const db = () => admin.firestore();
@@ -114,40 +115,45 @@ async function giveJoinPoints(ctx, uid, profile, refCodeIn) {
 
 /* ---------- self registration ---------- */
 async function selfRegister(ctx, body) {
-  const { user, flags } = ctx;
+  const { user, flags } = ctx, t = tracer(ctx, 'selfRegister');
+  t('start', { role: user.role, hasEmail: !!user.email, hasTurnstile: !!body.turnstile, consent: body.consent === true, hasRef: !!body.ref });
   guard(flags, { feature: 'selfRegister', mutating: true, role: user.role });
   if (!user.email) throw E.forbidden('A verified Google account is required');
-  await verifyTurnstile(body.turnstile, ctx.ip);
-  await enforce(`selfreg:${user.uid}`, 5, 3600);
+  await verifyTurnstile(body.turnstile, ctx.ip); t('turnstile ok');
+  await enforce(`selfreg:${user.uid}`, 5, 3600); t('rate limit ok');
   const have = await readProfile(user.uid);
-  if (have) return { status: 'already', profile: have };
+  if (have) { t('already registered'); return { status: 'already', profile: have }; }
   if (body.consent !== true) throw E.badRequest('Consent is required');
   const g = await geoFor(flags);
   const r = V.validateMember({ ...body, regDate: null }, { geo: g, minRegDate: flags.minRegDate, requirePhone: true });
-  if (!r.ok) return { status: 'invalid', errors: r.errors };
+  if (!r.ok) { t('validation failed', { fields: r.errors.map(e => e.f) }); return { status: 'invalid', errors: r.errors }; }
+  t('validation ok');
   const v = { ...r.value, source: 'self' }, h = idHash(v.idNo);
   try {
     await col().doc(h).create(buildDoc(v, { uid: user.uid, createdBy: user.uid }, h, cipher()));
   } catch (e) {
-    if (isExists(e)) return { status: 'help' }; // deliberately generic: do not reveal whose record exists
+    if (isExists(e)) { t('member doc already exists, answering help'); return { status: 'help' }; } // deliberately generic: do not reveal whose record exists
+    t('member doc create failed', { error: String(e && e.message || e).slice(0, 200) });
     throw e;
   }
-  const profile = await makeProfile(user.uid, user, v, h);
-  await live.applyDeltas(live.merge(live.statsDelta(v, 1), { [`live/stats/w/${v.wardCode}/linked`]: 1, 'live/stats/linked': 1 }));
-  await live.pushFeed([{ dn: profile.dn, w: v.wardCode }]);
-  await giveJoinPoints(ctx, user.uid, profile, body.ref);
+  t('member doc created');
+  const profile = await makeProfile(user.uid, user, v, h); t('profile written');
+  await live.applyDeltas(live.merge(live.statsDelta(v, 1), { [`live/stats/w/${v.wardCode}/linked`]: 1, 'live/stats/linked': 1 })); t('live stats updated');
+  await live.pushFeed([{ dn: profile.dn, w: v.wardCode }]); t('feed pushed');
+  await giveJoinPoints(ctx, user.uid, profile, body.ref); t('points awarded');
   return { status: 'ok', profile: await readProfile(user.uid) };
 }
 
 /* ---------- reconciliation: Google account <-> existing record by ID + DOB ---------- */
 async function reconcile(ctx, body) {
-  const { user, flags } = ctx;
+  const { user, flags } = ctx, t = tracer(ctx, 'reconcile');
+  t('start', { role: user.role, hasEmail: !!user.email, hasTurnstile: !!body.turnstile });
   guard(flags, { feature: 'selfRegister', mutating: true, role: user.role });
   if (!user.email) throw E.forbidden('A verified Google account is required');
-  await verifyTurnstile(body.turnstile, ctx.ip);
-  await enforce(`recon:${user.uid}`, 5, 86400); await enforce(`reconip:${ctx.ip}`, 30, 3600);
+  await verifyTurnstile(body.turnstile, ctx.ip); t('turnstile ok');
+  await enforce(`recon:${user.uid}`, 5, 86400); await enforce(`reconip:${ctx.ip}`, 30, 3600); t('rate limits ok');
   const have = await readProfile(user.uid);
-  if (have) return { status: 'merged', profile: have };
+  if (have) { t('already has profile'); return { status: 'merged', profile: have }; }
   const id = V.normId(body.idNo).value, dob = V.parseDob(body.dob);
   if (!/^\d{7,8}$/.test(id) || !dob) throw E.badRequest('Check your ID number and date of birth');
   const h = idHash(id), ref = col().doc(h), c = cipher();
@@ -155,6 +161,7 @@ async function reconcile(ctx, body) {
   let okDob = false;
   if (snap.exists && m.status === 'active') { try { okDob = safeEqual(c.decrypt(m.dobEnc, h), dob); } catch (e) { okDob = false; } }
   if (okDob && flags.requirePhoneLast4) { try { okDob = safeEqual(c.decrypt(m.phoneEnc, h).slice(-4), String(body.last4 || '')); } catch (e) { okDob = false; } }
+  t('lookup done', { recordFound: snap.exists, dobMatch: okDob });  // booleans only; the client still gets one generic answer
   if (!okDob) return { status: 'no_match' };            // same answer for "no record" and "wrong DOB": no enumeration oracle
   if (m.uid && m.uid !== user.uid) return { status: 'help' };
   await db().runTransaction(async tx => {

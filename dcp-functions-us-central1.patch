@@ -1,0 +1,65 @@
+diff --git a/firebase.json b/firebase.json
+index f9840ea..385632b 100644
+--- a/firebase.json
++++ b/firebase.json
+@@ -9,7 +9,7 @@
+     "ignore": ["**/.*", "**/node_modules/**", "assets/templates/*.py"],
+     "cleanUrls": true,
+     "rewrites": [
+-      { "source": "/api/**", "function": { "functionId": "api", "region": "africa-south1" } },
++      { "source": "/api/**", "function": { "functionId": "api", "region": "us-central1" } },
+       { "source": "**", "destination": "/index.html" }
+     ],
+     "headers": [
+diff --git a/functions/.env.example b/functions/.env.example
+index 191e746..52f03b3 100644
+--- a/functions/.env.example
++++ b/functions/.env.example
+@@ -1,5 +1,5 @@
+ # Copy to .env.<projectId> (e.g. .env.dcp-prod). Not secret values: those go in Secret Manager.
+ RTDB_URL=https://YOUR-PROJECT-default-rtdb.europe-west1.firebasedatabase.app
+-FUNCTIONS_REGION=africa-south1
++FUNCTIONS_REGION=us-central1
+ # Set to true ONLY after Cloudflare is in front and sends the X-Edge-Key header (see cloudflare/README.md)
+ EDGE_REQUIRED=false
+diff --git a/functions/index.js b/functions/index.js
+index 462fe3f..b58cfb5 100644
+--- a/functions/index.js
++++ b/functions/index.js
+@@ -4,7 +4,7 @@ const { setGlobalOptions } = require('firebase-functions/v2');
+ const { onRequest } = require('firebase-functions/v2/https');
+ 
+ admin.initializeApp({ databaseURL: process.env.RTDB_URL });
+-const REGION = process.env.FUNCTIONS_REGION || 'africa-south1';
++const REGION = process.env.FUNCTIONS_REGION || 'us-central1';
+ setGlobalOptions({ region: REGION, maxInstances: 20 });
+ 
+ const secrets = require('./src/lib/secrets');
+@@ -13,9 +13,9 @@ const { handle } = require('./src/router');
+ // concurrency 80: one instance serves many requests at once, which is what keeps free GB-seconds sufficient during spikes.
+ exports.api = onRequest({ secrets: secrets.ALL, concurrency: 80, memory: '256MiB', timeoutSeconds: 30, cors: false, invoker: 'public' }, handle);
+ 
+-// Cloud Scheduler is not available in africa-south1, so jobs are PRIVATE HTTP functions here and are triggered by
++// Jobs are PRIVATE HTTP functions here and are triggered by
+ // Scheduler jobs created in a supported region (see scripts/setup-scheduler.sh). The pings carry no personal data;
+-// all processing stays in africa-south1. invoker:'private' means only callers holding run.invoker (the scheduler's
++// data stays in Firestore (africa-south1). invoker:'private' means only callers holding run.invoker (the scheduler's
+ // service account, via OIDC) can reach them.
+ const job = (fn) => async (req, res) => {
+   try { await fn(); res.status(200).send('ok'); }
+diff --git a/scripts/setup-scheduler.sh b/scripts/setup-scheduler.sh
+index 03937f2..42b7ac7 100644
+--- a/scripts/setup-scheduler.sh
++++ b/scripts/setup-scheduler.sh
+@@ -1,9 +1,9 @@
+ #!/usr/bin/env bash
+ # Run AFTER `firebase deploy --only functions`. Creates Cloud Scheduler jobs in a supported region that ping the
+-# private africa-south1 functions with an OIDC token. Idempotent (create or update).
++# private us-central1 functions with an OIDC token. Idempotent (create or update).
+ set -euo pipefail
+ PROJECT="${PROJECT:-dcpyouthke}"
+-FN_REGION="${FN_REGION:-africa-south1}"
++FN_REGION="${FN_REGION:-us-central1}"
+ SCHED_REGION="${SCHED_REGION:-us-central1}"
+ SA="${SA:-296111850266-compute@developer.gserviceaccount.com}"
+ TZ_NAME="Africa/Nairobi"

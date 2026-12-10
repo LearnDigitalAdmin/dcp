@@ -8,6 +8,7 @@ const { AppError, E } = require('./lib/errors');
 const { logError } = require('./lib/audit');
 const { enforce } = require('./lib/ratelimit');
 const secrets = require('./lib/secrets');
+const { logLine } = require('./lib/trace');
 const members = require('./handlers/members');
 const adminH = require('./handlers/admin');
 const rootH = require('./handlers/root');
@@ -48,8 +49,8 @@ async function clientError(ctx, body) {
   return { ok: true };
 }
 
-function send(res, status, body, cache) {
-  res.set({ 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': cache || 'no-store' });
+function send(res, status, body, cache, ref) {
+  res.set({ 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': cache || 'no-store', ...(ref ? { 'X-Ref': ref } : {}) });
   res.status(status).send(JSON.stringify(body));
 }
 
@@ -57,6 +58,7 @@ async function handle(req, res) {
   const ref = crypto.randomBytes(4).toString('hex').toUpperCase();
   const path = req.path.replace(/^\/api/, '').replace(/\/+$/, '') || '/';
   const key = `${req.method} ${path}`;
+  const t0 = Date.now();
   const ctx = { ref, route: key, ip: req.headers['cf-connecting-ip'] || req.ip || '', user: null, flags: null };
   try {
     if (process.env.FUNCTIONS_EMULATOR !== 'true' && process.env.EDGE_REQUIRED === 'true') {
@@ -72,11 +74,14 @@ async function handle(req, res) {
     if (r.auth === 'user') { guard(ctx.flags, { feature: null, mutating: false, role: ctx.user.role }); if (ctx.flags.kill.signIn && ctx.user.role !== 'root') throw E.off('Sign-in'); }
     const body = req.method === 'POST' ? (req.body && typeof req.body === 'object' ? req.body : {}) : {};
     const out = await r.h(ctx, body);
-    return send(res, 200, out, r.cache);
+    // log state-changing calls (not the polled public reads or the client error beacon)
+    if (req.method !== 'GET' && !key.startsWith('POST /public/') && key !== 'POST /log/error') logLine('INFO', `${key} 200 ${Date.now() - t0}ms ref=${ref}`, { ref, route: key, status: 200, ms: Date.now() - t0, uid: ctx.user ? ctx.user.uid : null, result: out && out.status });
+    return send(res, 200, out, r.cache, ref);
   } catch (e) {
     const err = e instanceof AppError ? e : Object.assign(new AppError(500, 'INTERNAL', 'Something went wrong'), { stack: e.stack, cause: e });
     if (!(e instanceof AppError) || e.status >= 500) { console.error(ref, key, e); await logError(ctx, e instanceof AppError ? e : Object.assign(e, { status: 500 })); }
-    return send(res, err.status, { error: { code: err.code, message: err.status === 500 ? 'Something went wrong' : err.message, ref } });
+    else if (key !== 'POST /log/error') logLine('WARNING', `${key} ${err.status} ${err.code} ref=${ref}`, { ref, route: key, status: err.status, code: err.code, msg: err.message, ms: Date.now() - t0, uid: ctx.user ? ctx.user.uid : null });  // 4xx used to leave no server log at all
+    return send(res, err.status, { error: { code: err.code, message: err.status === 500 ? 'Something went wrong' : err.message, ref } }, null, ref);
   }
 }
 module.exports = { handle, ROUTES };
