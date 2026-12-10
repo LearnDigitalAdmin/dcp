@@ -9,6 +9,13 @@ DCP.config = {
   apiBase: '/api',
   googleClientId: '',                 // OAuth Web client id (Google Identity Services)
   turnstileSiteKey: '',               // Cloudflare Turnstile site key (empty = skip widget)
-  firebase: { apiKey: '', authDomain: '', projectId: '', appId: '', databaseURL: '' },
+  // Public web identifiers, not secrets. Access is controlled by security rules, Auth and the API.
+  firebase: {
+    apiKey: 'AIzaSyBSgLmBXW1xzM7g7OuO4irTNAXo950Zmy0',
+    authDomain: 'dcpyouthke.firebaseapp.com',
+    projectId: 'dcpyouthke',
+    appId: '1:296111850266:web:c73c884f472a42429462a3',
+    databaseURL: 'https://dcpyouthke-default-rtdb.firebaseio.com'
+  },
   shortLink: 'skiza.example/j'        // display only; real invite links use the current origin
 };
