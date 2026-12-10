@@ -1,0 +1,84 @@
+From a1cdfb894bf4d628dc2804a1712a074cf3958315 Mon Sep 17 00:00:00 2001
+From: fix <fix@local>
+Date: Thu, 10 Dec 2026 13:46:38 +0000
+Subject: [PATCH] Replace onSchedule with private HTTP jobs + Scheduler setup
+ script (africa-south1 has no Cloud Scheduler)
+
+---
+ functions/index.js         | 16 ++++++++++++----
+ scripts/setup-scheduler.sh | 32 ++++++++++++++++++++++++++++++++
+ 2 files changed, 44 insertions(+), 4 deletions(-)
+ create mode 100755 scripts/setup-scheduler.sh
+
+diff --git a/functions/index.js b/functions/index.js
+index 41af2a0..462fe3f 100644
+--- a/functions/index.js
++++ b/functions/index.js
+@@ -2,7 +2,6 @@
+ const admin = require('firebase-admin');
+ const { setGlobalOptions } = require('firebase-functions/v2');
+ const { onRequest } = require('firebase-functions/v2/https');
+-const { onSchedule } = require('firebase-functions/v2/scheduler');
+ 
+ admin.initializeApp({ databaseURL: process.env.RTDB_URL });
+ const REGION = process.env.FUNCTIONS_REGION || 'africa-south1';
+@@ -13,6 +12,15 @@ const { handle } = require('./src/router');
+ 
+ // concurrency 80: one instance serves many requests at once, which is what keeps free GB-seconds sufficient during spikes.
+ exports.api = onRequest({ secrets: secrets.ALL, concurrency: 80, memory: '256MiB', timeoutSeconds: 30, cors: false, invoker: 'public' }, handle);
+-exports.publishLive = onSchedule({ schedule: 'every 1 minutes', timeoutSeconds: 60 }, require('./src/jobs/publishLive').run);
+-exports.releaseHolds = onSchedule({ schedule: 'every 60 minutes', timeoutSeconds: 120 }, require('./src/jobs/releaseHolds').run);
+-exports.nightlyReconcile = onSchedule({ schedule: '30 2 * * *', timeZone: 'Africa/Nairobi', timeoutSeconds: 540, memory: '512MiB' }, require('./src/jobs/reconcile').run);
++
++// Cloud Scheduler is not available in africa-south1, so jobs are PRIVATE HTTP functions here and are triggered by
++// Scheduler jobs created in a supported region (see scripts/setup-scheduler.sh). The pings carry no personal data;
++// all processing stays in africa-south1. invoker:'private' means only callers holding run.invoker (the scheduler's
++// service account, via OIDC) can reach them.
++const job = (fn) => async (req, res) => {
++  try { await fn(); res.status(200).send('ok'); }
++  catch (e) { console.error('job failed', e); res.status(500).send('error'); }
++};
++exports.publishLive = onRequest({ invoker: 'private', timeoutSeconds: 60, maxInstances: 1 }, job(require('./src/jobs/publishLive').run));
++exports.releaseHolds = onRequest({ invoker: 'private', timeoutSeconds: 120, maxInstances: 1 }, job(require('./src/jobs/releaseHolds').run));
++exports.nightlyReconcile = onRequest({ invoker: 'private', timeoutSeconds: 540, memory: '512MiB', maxInstances: 1 }, job(require('./src/jobs/reconcile').run));
+diff --git a/scripts/setup-scheduler.sh b/scripts/setup-scheduler.sh
+new file mode 100755
+index 0000000..46f0213
+--- /dev/null
++++ b/scripts/setup-scheduler.sh
+@@ -0,0 +1,32 @@
++#!/usr/bin/env bash
++# Run AFTER `firebase deploy --only functions`. Creates Cloud Scheduler jobs in a supported region that ping the
++# private africa-south1 functions with an OIDC token. Idempotent (create or update).
++set -euo pipefail
++PROJECT="${PROJECT:-dcpyouthke}"
++FN_REGION="${FN_REGION:-africa-south1}"
++SCHED_REGION="${SCHED_REGION:-europe-west1}"
++SA="${SA:-296111850266-compute@developer.gserviceaccount.com}"
++TZ_NAME="Africa/Nairobi"
++
++gcloud services enable cloudscheduler.googleapis.com --project "$PROJECT"
++
++upsert() { # name schedule function-id(lowercase cloud run service)
++  local name=$1 sched=$2 svc=$3
++  local url
++  url=$(gcloud run services describe "$svc" --region "$FN_REGION" --project "$PROJECT" --format='value(status.url)')
++  gcloud run services add-iam-policy-binding "$svc" --region "$FN_REGION" --project "$PROJECT" \
++    --member "serviceAccount:$SA" --role roles/run.invoker >/dev/null
++  local args=(--project "$PROJECT" --location "$SCHED_REGION" --schedule "$sched" --time-zone "$TZ_NAME"
++    --uri "$url" --http-method POST --oidc-service-account-email "$SA" --oidc-token-audience "$url"
++    --attempt-deadline 540s)
++  if gcloud scheduler jobs describe "$name" --project "$PROJECT" --location "$SCHED_REGION" >/dev/null 2>&1; then
++    gcloud scheduler jobs update http "$name" "${args[@]}"
++  else
++    gcloud scheduler jobs create http "$name" "${args[@]}"
++  fi
++}
++
++upsert dcp-publish-live       "* * * * *"  publishlive
++upsert dcp-release-holds      "0 * * * *"  releaseholds
++upsert dcp-nightly-reconcile  "30 2 * * *" nightlyreconcile
++echo "done"
+-- 
+2.43.0
+
