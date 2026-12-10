@@ -1,0 +1,139 @@
+/* LIVE backend adapter: Firebase Auth (Google) + the /api Functions + Realtime Database for live counters.
+ * Same interface as adapters/local.js. NOTE: written to the contract in docs/CONTRACT.md; exercise it against the
+ * Firebase emulators / a staging project before production (see README "Verification status"). */
+(function () {
+  const D = window.DCP, C = D.config;
+  if (C.mode === 'demo') return;
+  const SDK = 'https://www.gstatic.com/firebasejs/11.0.2/';
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  let fb = null;
+  async function sdk() {
+    if (fb) return fb;
+    const [a, au, db] = await Promise.all([import(SDK + 'firebase-app.js'), import(SDK + 'firebase-auth.js'), import(SDK + 'firebase-database.js')]);
+    const app = a.initializeApp(C.firebase);
+    fb = { au, db, auth: au.getAuth(app), rtdb: C.firebase.databaseURL ? db.getDatabase(app) : null };
+    return fb;
+  }
+  const mkErr = (m, extra) => Object.assign(new Error(m), extra);
+
+  async function api(path, body, o = {}) {
+    const method = o.method || 'POST', headers = { 'content-type': 'application/json' };
+    if (o.auth !== false) {
+      const f = await sdk(), u = f.auth.currentUser;
+      if (!u) throw mkErr('Sign in required', { status: 401, code: 'UNAUTHENTICATED' });
+      headers.authorization = 'Bearer ' + await u.getIdToken();
+    }
+    for (let i = 0; ; i++) {
+      try {
+        const r = await fetch(C.apiBase + path, { method, headers, body: method === 'POST' ? JSON.stringify(body || {}) : undefined });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw mkErr((j.error && j.error.message) || 'Request failed', { status: r.status, code: j.error && j.error.code, ref: j.error && j.error.ref });
+        return j;
+      } catch (e) {
+        if (e.status) throw e;                               // server answered: do not blindly retry
+        if (i >= (o.retries == null ? 2 : o.retries)) throw mkErr('No connection', { code: 'NETWORK' });
+        await sleep(600 * Math.pow(2, i) + Math.random() * 400);
+      }
+    }
+  }
+  function loadScript(src) { return new Promise((res, rej) => { if (document.querySelector(`script[src="${src}"]`)) return res(); const s = document.createElement('script'); s.src = src; s.async = true; s.onload = res; s.onerror = rej; document.head.appendChild(s); }); }
+
+  async function turnstileToken() {
+    if (!C.turnstileSiteKey) return '';
+    await loadScript('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit');
+    return new Promise((res, rej) => {
+      const box = document.createElement('div'); document.body.appendChild(box);
+      window.turnstile.render(box, { sitekey: C.turnstileSiteKey, size: 'invisible', callback: t => { res(t); box.remove(); }, 'error-callback': () => { rej(mkErr('Check failed', { code: 'CAPTCHA' })); box.remove(); } });
+    });
+  }
+  async function refreshSession(forceToken) {
+    const f = await sdk(), u = f.auth.currentUser;
+    if (!u) { D.state.session = null; D.bus.emit('session'); return null; }
+    let t = await u.getIdTokenResult(!!forceToken);
+    if (!t.claims.role) { try { const c = await api('/auth/claim', {}); if (c.refresh) t = await u.getIdTokenResult(true); } catch (e) { /* plain member */ } }
+    D.state.session = { role: t.claims.role || 'member', uid: u.uid, email: u.email, name: u.displayName || u.email };
+    D.bus.emit('session'); return D.state.session;
+  }
+  const dayStr = k => `${k.slice(0, 4)}-${k.slice(4, 6)}-${k.slice(6)}`;
+
+  /** Turn the RTDB counter tree into the same snapshot shape the UI uses everywhere. */
+  function shape(api_, f) {
+    const s = api_.stats || {}, W = s.w || {}, today = D.todayISO(), yday = D.addDays(today, -1), wk = D.addDays(today, -6);
+    const o = { asOf: api_.asOf, total: 0, today: 0, yesterday: 0, week: 0, linked: 0, youth: 0, pwd: 0, M: 0, F: 0, src: { admin: 0, import: 0, self: 0 }, daily: [], wards: [], villages: [], registrars: [], batches: [], target: (api_.flags || {}).target || 0, feed: [] };
+    const dm = {}; for (let i = 13; i >= 0; i--) dm[D.addDays(today, -i)] = 0;
+    const inR = d => (!f.from || d >= f.from) && (!f.to || d <= f.to);
+    D.geo.wards().forEach(w => {
+      const x = W[w.code] || {}, geoOk = (!f.constCode || w.constCode === f.constCode) && (!f.countyCode || w.countyCode === f.countyCode);
+      const days = Object.entries(x.d || {}).map(([k, n]) => [dayStr(k), n]);
+      const n = (f.from || f.to) ? days.filter(([d]) => inR(d)).reduce((a, [, n_]) => a + n_, 0) : (x.n || 0);
+      if (geoOk) o.wards.push({ code: w.code, name: w.name, constCode: w.constCode, rv: w.rv2022, n, today: (x.d || {})[today.replace(/-/g, '')] || 0 });
+      if (!geoOk || (f.ward && w.code !== f.ward)) return;
+      o.total += f.village ? 0 : n; o.linked += x.linked || 0; o.youth += x.youth || 0; o.pwd += x.pwd || 0; o.M += x.M || 0; o.F += x.F || 0;
+      ['admin', 'import', 'self'].forEach(k => { o.src[k] += (x.src || {})[k] || 0; });
+      days.forEach(([d, n_]) => { if (d in dm) dm[d] += n_; if (d === today) o.today += n_; if (d === yday) o.yesterday += n_; if (d >= wk) o.week += n_; });
+      Object.entries(s.v || {}).forEach(([k, v]) => { if (k.startsWith(w.code + '|')) o.villages.push({ key: k, w: w.name, v: k.split('|')[1], n: v.n || 0 }); });
+    });
+    if (f.village) { const v = (s.v || {})[f.ward + '|' + f.village]; o.total = v ? v.n || 0 : 0; }
+    o.daily = Object.entries(dm).map(([d, n]) => ({ d, n }));
+    o.wards.sort((a, b) => b.n / b.rv - a.n / a.rv); o.villages.sort((a, b) => b.n - a.n); o.villages = o.villages.slice(0, 12);
+    o.rv = D.geo.totalRV({ ward: f.ward, constCode: f.constCode, countyCode: f.countyCode });
+    o.feed = (api_.feed || []).map(x => ({ dn: x.dn, w: (D.geo.ward(x.w) || {}).name || '', t: x.t }));
+    return o;
+  }
+
+  const B = {
+    mode: 'live',
+    async init() {
+      D.initGeo(); const f = await sdk();
+      f.au.onAuthStateChanged(f.auth, () => refreshSession());
+      try { const j = await api('/public/flags', null, { method: 'GET', auth: false }); D.state.flags = j.flags; } catch (e) { /* offline: keep defaults */ }
+    },
+    session: () => D.state.session,
+    async signInGoogle() {
+      const f = await sdk(); await loadScript('https://accounts.google.com/gsi/client');
+      return new Promise((res, rej) => {
+        window.google.accounts.id.initialize({ client_id: C.googleClientId, callback: async r => { try { await f.au.signInWithCredential(f.auth, f.au.GoogleAuthProvider.credential(r.credential)); D.closeModal(); res(await refreshSession(true)); } catch (e) { rej(e); } } });
+        const d = D.modal('<h3>Continue with Google</h3><div id="gbtn" class="mt"></div>');
+        window.google.accounts.id.renderButton(d.querySelector('#gbtn'), { theme: 'outline', size: 'large', text: 'continue_with', shape: 'pill' });
+      });
+    },
+    async demoRole() { /* not available live */ },
+    async signOut() { const f = await sdk(); await f.au.signOut(f.auth); },
+    async flags() { return (await api('/public/flags', null, { method: 'GET', auth: false })).flags; },
+    async stats(f) { return shape(await api('/public/stats', null, { method: 'GET', auth: false }), f || {}); },
+    async leaders(f) {
+      const scope = f.village ? `${f.ward}|${f.village}` : f.ward || 'all';
+      const j = await api('/public/leaders', { scope }, { auth: false });
+      const pub = await api('/public/stats', null, { method: 'GET', auth: false });
+      return { members: j.rows.map(r => ({ dn: r.dn, w: (D.geo.ward(r.w) || {}).name || '', pts: r.pts })), mobilisers: ((pub.leaders || {}).mobilisers || []).map(r => ({ dn: r.dn, w: (D.geo.ward(r.w) || {}).name || '', n: r.n })) };
+    },
+    subscribe(cb) {
+      let off = false, un = null;
+      sdk().then(f => { if (off || !f.rtdb) return; un = f.db.onValue(f.db.ref(f.rtdb, 'live/stats'), () => cb()); }).catch(() => { });
+      const t = setInterval(cb, 30000);
+      return () => { off = true; clearInterval(t); if (un) un(); };
+    },
+    async reconcile(p) { return api('/member/reconcile', { ...p, turnstile: await turnstileToken(), ref: sessionStorage.getItem('dcp.ref') || '' }); },
+    async selfRegister(rec, ref) { return api('/member/self-register', { ...rec, ref, consent: true, turnstile: await turnstileToken() }); },
+    async me() { const j = await api('/me', {}); return j.profile ? { ...j.profile, name: j.profile.dn, led: (j.ledger || []).map(l => ({ a: l.a, p: l.p, t: l.t, label: (window.DCPShared.points.ACTIONS[l.a] || {}).label || l.a })) } : null; },
+    async checkin() { return api('/me/checkin', {}); },
+    async registerBatch(items, meta) { return api('/admin/members/register-batch', { items, source: meta.source, batchId: meta.batchId, sheetNo: meta.sheetNo, defaults: meta.defaults }, { retries: 1 }); },
+    async listMembers(f, cursor) { const j = await api('/admin/members/list', { filters: f, cursor }); return { rows: j.rows.map(r => ({ ...r, age: new Date().getFullYear() - r.yob })), next: j.next, total: null }; },
+    async exportMembers(f) {
+      const out = []; let after = null, hdr = null;
+      for (;;) { const j = await api('/admin/members/export', { filters: { wardCode: f.ward }, after }); hdr = j.header; out.push(...j.rows); if (j.done) break; after = j.after; }
+      return D.csv([hdr].concat(out));
+    },
+    async quarantine(batchId, undo) { let n = 0, more = true; while (more) { const j = await api('/root/batch/quarantine', { batchId, undo }); n += j.changed; more = j.remaining; } return { changed: n }; },
+    async setFlags(patch) { const j = await api('/root/flags/set', { patch }); D.state.flags = j.flags; return j.flags; },
+    async setScope(level) { await B.setFlags({ scope: level === 'county' ? { level: 'county', code: '032' } : { level: 'constituency', code: '168' } }); location.reload(); },
+    async listAdmins() { return (await api('/admin/admins/list', {})).rows; },
+    async addAdmin(email, role) { await api('/admin/admins/add', { email, role }); return B.listAdmins(); },
+    async setAdminStatus(email, status) { await api('/admin/admins/status', { email, status }); return B.listAdmins(); },
+    async addVillage(wardCode, name) { await api('/admin/geo/add-village', { wardCode, name }); D.geo.addVillage(wardCode, name); },
+    async logs() { const [a, e] = await Promise.all([api('/root/logs/audit', {}), api('/root/logs/errors', {})]); return { audit: a.rows.map(r => ({ t: r.t, role: r.role, action: r.action, target: r.target })), errors: e.rows.map(r => ({ t: r.t, ref: r.ref, role: r.role, route: r.route, message: r.msg })) }; },
+    logError(e) { try { fetch(C.apiBase + '/log/error', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...e, ua: navigator.userAgent, ver: C.version }), keepalive: true }); } catch (x) { /* ignore */ } },
+    award() { }, hasMe: () => true, sim() { }
+  };
+  D.backend = B;
+})();

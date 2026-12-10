@@ -1,0 +1,73 @@
+'use strict';
+/* Admin accounts. NO sign-up: roles exist only as invites created by root/special, claimed by a verified Google
+ * email. Claims are written by this server only. Special admins can add candidate/agent roles, never special/root. */
+const admin = require('firebase-admin');
+const { sha256 } = require('../lib/crypto');
+const { E } = require('../lib/errors');
+const { audit } = require('../lib/audit');
+const { requireRole } = require('../lib/auth');
+const V = require('../shared/validate');
+
+const ROLES_BY = { root: ['special', 'candidate', 'agent'], special: ['candidate', 'agent'] };
+const col = () => admin.firestore().collection('invites');
+const emailKey = e => sha256(String(e).trim().toLowerCase());
+
+async function addAdmin(ctx, body) {
+  const { user } = ctx; requireRole(user, ['root', 'special']);
+  const email = String(body.email || '').trim().toLowerCase(), role = body.role;
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw E.badRequest('Valid email required');
+  if (!ROLES_BY[user.role].includes(role)) throw E.forbidden(`You cannot add ${role}`);
+  const ref = col().doc(emailKey(email));
+  if ((await ref.get()).exists) throw E.conflict('This email already has a role (edit or suspend it instead)');
+  const doc = { email, role, scope: body.scope || null, status: 'active', by: user.uid, at: admin.firestore.FieldValue.serverTimestamp() };
+  if (role === 'candidate') doc.aid = String(body.aid || '').slice(0, 40) || null; // 1 agent <-> 1 aspirant (enforced in aspirants module)
+  await ref.create(doc);
+  await audit(ctx, 'admins.add', emailKey(email).slice(0, 12), { role });
+  return { ok: true };
+}
+
+/** Called by the signed-in person after Google sign-in. Applies the invite's role as custom claims. */
+async function claim(ctx) {
+  const { user } = ctx;
+  if (!user.email) throw E.forbidden('Verified email required');
+  const s = await col().doc(emailKey(user.email)).get();
+  if (!s.exists || s.data().status !== 'active') return { role: 'member' };
+  const d = s.data();
+  const claims = { role: d.role, ...(d.aid ? { aid: d.aid } : {}), ...(d.pa ? { pa: 1 } : {}), ...(d.scope ? { scl: d.scope.level, scc: d.scope.code } : {}) };
+  await admin.auth().setCustomUserClaims(user.uid, claims);
+  await s.ref.update({ claimedBy: user.uid, claimedAt: admin.firestore.FieldValue.serverTimestamp() });
+  await audit(ctx, 'admins.claim', emailKey(user.email).slice(0, 12), { role: d.role });
+  return { role: d.role, refresh: true }; // client must call getIdToken(true)
+}
+
+async function listAdmins(ctx) {
+  requireRole(ctx.user, ['root', 'special']);
+  const snap = await col().orderBy('at', 'desc').limit(200).get();
+  const rows = snap.docs.map(d => { const x = d.data(); return { email: x.email, role: x.role, status: x.status, aid: x.aid || null, claimed: !!x.claimedBy }; })
+    .filter(r => ctx.user.role === 'root' || ROLES_BY.special.includes(r.role));
+  return { rows };
+}
+
+async function setAdminStatus(ctx, body) {
+  const { user } = ctx; requireRole(user, ['root', 'special']);
+  const ref = col().doc(emailKey(body.email)), s = await ref.get();
+  if (!s.exists) throw E.notFound();
+  if (!ROLES_BY[user.role].includes(s.data().role)) throw E.forbidden();
+  const status = body.status === 'suspended' ? 'suspended' : 'active';
+  await ref.update({ status });
+  const uid = s.data().claimedBy;
+  if (uid && status === 'suspended') { await admin.auth().setCustomUserClaims(uid, {}); await admin.auth().revokeRefreshTokens(uid); }
+  await audit(ctx, 'admins.status', emailKey(body.email).slice(0, 12), { status });
+  return { ok: true };
+}
+
+async function addVillage(ctx, body) {
+  requireRole(ctx.user, ['root', 'special']);
+  const name = V.normVillage(body.name), ward = String(body.wardCode || '');
+  if (!name || !/^\d{4}$/.test(ward)) throw E.badRequest('Ward and village name required');
+  await admin.database().ref(`public/villages/${ward}/${V.keySafe(name.toLowerCase())}`).set(name);
+  await audit(ctx, 'geo.addVillage', ward, { name });
+  return { ok: true };
+}
+
+module.exports = { addAdmin, claim, listAdmins, setAdminStatus, addVillage };

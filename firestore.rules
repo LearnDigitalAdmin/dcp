@@ -1,0 +1,12 @@
+rules_version = '2';
+// ZERO client access to Firestore. Every read and write goes through Cloud Functions (Admin SDK bypasses rules),
+// which re-validate, rate-limit, audit and obey kill switches. This is what keeps outside tampering near zero and
+// what makes "special admins cannot download data" enforceable (they cannot query the database themselves).
+// Public/live data is served from cached API responses and Realtime Database, never from Firestore reads.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

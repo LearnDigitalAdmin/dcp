@@ -1,0 +1,22 @@
+{
+  "indexes": [
+    { "collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "wardCode", "order": "ASCENDING" }, { "fieldPath": "regDate", "order": "DESCENDING" }] },
+    { "collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "constCode", "order": "ASCENDING" }, { "fieldPath": "regDate", "order": "DESCENDING" }] },
+    { "collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "countyCode", "order": "ASCENDING" }, { "fieldPath": "regDate", "order": "DESCENDING" }] },
+    { "collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "regDate", "order": "DESCENDING" }] },
+    { "collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "wardCode", "order": "ASCENDING" }, { "fieldPath": "village", "order": "ASCENDING" }, { "fieldPath": "regDate", "order": "DESCENDING" }] },
+    { "collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "wardCode", "order": "ASCENDING" }, { "fieldPath": "sex", "order": "ASCENDING" }, { "fieldPath": "regDate", "order": "DESCENDING" }] },
+    { "collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "wardCode", "order": "ASCENDING" }, { "fieldPath": "pwd", "order": "ASCENDING" }, { "fieldPath": "regDate", "order": "DESCENDING" }] },
+    { "collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "wardCode", "order": "ASCENDING" }, { "fieldPath": "source", "order": "ASCENDING" }, { "fieldPath": "regDate", "order": "DESCENDING" }] },
+    { "collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "wardCode", "order": "ASCENDING" }, { "fieldPath": "yob", "order": "DESCENDING" }] },
+    { "collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "yob", "order": "DESCENDING" }] },
+    { "collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "batchId", "order": "ASCENDING" }, { "fieldPath": "regDate", "order": "DESCENDING" }] },
+    { "collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "searchKey", "order": "ASCENDING" }] },
+    { "collectionGroup": "audit", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "action", "order": "ASCENDING" }, { "fieldPath": "t", "order": "DESCENDING" }] },
+    { "collectionGroup": "errorLogs", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "ref", "order": "ASCENDING" }, { "fieldPath": "t", "order": "DESCENDING" }] },
+    { "collectionGroup": "errorLogs", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "uid", "order": "ASCENDING" }, { "fieldPath": "t", "order": "DESCENDING" }] }
+  ],
+  "fieldOverrides": [
+    { "collectionGroup": "errorLogs", "fieldPath": "expireAt", "ttl": true, "indexes": [{ "order": "ASCENDING", "queryScope": "COLLECTION" }] }
+  ]
+}

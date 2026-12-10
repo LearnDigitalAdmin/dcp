@@ -1,0 +1,20 @@
+rules_version = '2';
+// Phase 2 (aspirant photos, manifesto assets). Writes are limited by CUSTOM CLAIMS, which cost no extra reads:
+//  - a candidate agent may write only inside the folder of the ONE aspirant id in their claim (aid)
+//  - root/special may upload on behalf of any aspirant
+// Results-form photos (phase 4) use short-lived signed upload URLs issued by a function, not open rules.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /aspirants/{aid}/{file} {
+      allow read: if true;
+      allow write: if request.auth != null
+        && (request.auth.token.role in ['root', 'special'] || (request.auth.token.role == 'candidate' && request.auth.token.aid == aid))
+        && request.resource.size < 300 * 1024
+        && request.resource.contentType.matches('image/(webp|jpeg|png)');
+      allow delete: if request.auth != null && request.auth.token.role in ['root', 'special'];
+    }
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

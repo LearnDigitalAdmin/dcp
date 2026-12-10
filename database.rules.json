@@ -1,0 +1,49 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+
+    "live": {
+      ".read": true,
+      "leaders": { ".read": true },
+      "stats": { ".read": true },
+      "feed": { ".read": true },
+      "results": { ".read": true }
+    },
+    "public": { ".read": true },
+
+    "users": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid"
+      }
+    },
+    "led": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".indexOn": ".key"
+      }
+    },
+
+    "adm": {
+      ".read": "auth != null && (auth.token.role === 'root' || auth.token.role === 'special')"
+    },
+    "ops": {
+      "flags": { ".read": "auth != null && auth.token.role === 'root'" }
+    },
+
+    "lb": {
+      "m": {
+        "all": { ".indexOn": ".value" },
+        "w": { "$ward": { ".indexOn": ".value" } },
+        "v": { "$village": { ".indexOn": ".value" } }
+      },
+      "r": { "all": { ".indexOn": ".value" } },
+      "g": { "all": { ".indexOn": ".value" } }
+    },
+
+    "refs": {},
+    "pend": {},
+    "cap": {},
+    "rl": {}
+  }
+}

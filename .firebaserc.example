@@ -1,0 +1,1 @@
+{ "projects": { "default": "dcp-skiza-dev", "staging": "dcp-skiza-staging", "prod": "dcp-skiza-prod" } }
