@@ -88,7 +88,7 @@
     const def = ctx.defaults || {};
 
     const id = normId(rec.idNo);
-    if (!/^\d{7,8}$/.test(id.value)) err('idNo', 'id_format', 'ID must be 7 or 8 digits');
+    if (!/^\d{7,10}$/.test(id.value)) err('idNo', 'id_format', 'ID must be 7 to 10 digits');
     else { v.idNo = id.value; if (id.fixed) warn('idNo', 'id_autofix', `ID auto-corrected from "${id.original}"`); }
 
     v.surname = normName(rec.surname); if (!v.surname) err('surname', 'surname', 'Surname missing or has invalid characters');

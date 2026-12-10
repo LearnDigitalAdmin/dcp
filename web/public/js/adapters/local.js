@@ -121,7 +121,7 @@
     /* ---- member journeys ---- */
     async reconcile({ idNo, dob }) {
       await lat(); const fl = flags(); if (fl.kill.selfRegister || fl.lockdown) throw err('FEATURE_OFF', 503, 'Registration is paused by HQ');
-      const id = V.normId(idNo).value, d = V.parseDob(dob); if (!/^\d{7,8}$/.test(id) || !d) throw err('BAD_REQUEST', 400, 'Check your ID number and date of birth');
+      const id = V.normId(idNo).value, d = V.parseDob(dob); if (!/^\d{7,10}$/.test(id) || !d) throw err('BAD_REQUEST', 400, 'Check your ID number and date of birth');
       const m = idx.get(id);
       if (!m || m.status !== 'active' || m.dob !== d) return { status: 'no_match' };
       if (m.uid && m.uid !== D.state.session.uid) return { status: 'help' };

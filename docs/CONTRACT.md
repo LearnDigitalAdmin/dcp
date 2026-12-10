@@ -257,7 +257,7 @@ Applies to **admin registration (sheet + import)**; the member self-register flo
 - Screen mirrors the paper form **"DCP Registration Form 2026"**: NO, ID NO, SURNAME, OTHERNAMES, DOB, SEX, REGDATE, COUNTY, CONSTITUENCY, WARD, MOBILENO, PWD; **18 rows per sheet** (sheet number recorded).
 - **Auto-populated / set at top:** registration date (today, editable), county & constituency (from the scope and the chosen ward), default ward and village. Per-row ward can be overridden.
 - Keyboard flow (Enter → next field), DOB auto-mask, inline validation, duplicate-ID-on-sheet detection, mobile card layout.
-- Validation rules (shared): ID 7–8 digits (OCR slips `O→0`, `I/l→1` auto-fixed and flagged); DOB many formats, age ≥18; sex M/F; phone → `+254…`; names upper-cased letters only; ward fuzzy-matched; village normalised.
+- Validation rules (shared): ID 7–10 digits (OCR slips `O→0`, `I/l→1` auto-fixed and flagged); DOB many formats, age ≥18; sex M/F; phone → `+254…`; names upper-cased letters only; ward fuzzy-matched; village normalised.
 - Saves through the offline outbox (§9). Duplicate ID → "already on file", never overwritten.
 - **Adding a member does not create an account.** The record is `uid:null` until the person signs in and reconciles.
 

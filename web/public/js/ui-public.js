@@ -97,7 +97,7 @@
     J.idNo = val('j_id').trim(); J.dob = val('j_dob').trim(); J.msg = '';
     const id = V.normId(J.idNo).value, d = V.parseDob(J.dob);
     D.log('join', 'reconcile: submit', { idDigits: id.length, dobParsed: !!d });
-    if (!/^\d{7,8}$/.test(id)) { D.warn('join', 'reconcile: blocked locally, ID must be 7-8 digits'); J.msg = 'ID number must be 7 or 8 digits.'; return D.render(); }
+    if (!/^\d{7,10}$/.test(id)) { D.warn('join', 'reconcile: blocked locally, ID must be 7-10 digits'); J.msg = 'ID number must be 7 to 10 digits.'; return D.render(); }
     if (!d) { D.warn('join', 'reconcile: blocked locally, DOB did not parse'); J.msg = 'Please enter your date of birth as dd/mm/yyyy.'; return D.render(); }
     J.busy = true; D.render();
     const t0 = performance.now();

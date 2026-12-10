@@ -155,7 +155,7 @@ async function reconcile(ctx, body) {
   const have = await readProfile(user.uid);
   if (have) { t('already has profile'); return { status: 'merged', profile: have }; }
   const id = V.normId(body.idNo).value, dob = V.parseDob(body.dob);
-  if (!/^\d{7,8}$/.test(id) || !dob) throw E.badRequest('Check your ID number and date of birth');
+  if (!/^\d{7,10}$/.test(id) || !dob) throw E.badRequest('Check your ID number and date of birth');
   const h = idHash(id), ref = col().doc(h), c = cipher();
   const snap = await ref.get(), m = snap.data();
   let okDob = false;
