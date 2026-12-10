@@ -43,7 +43,7 @@
     await loadScript('https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit');
     return new Promise((res, rej) => {
       const box = document.createElement('div'); document.body.appendChild(box);
-      window.turnstile.render(box, { sitekey: C.turnstileSiteKey, size: 'invisible', callback: t => { res(t); box.remove(); }, 'error-callback': () => { rej(mkErr('Check failed', { code: 'CAPTCHA' })); box.remove(); } });
+      window.turnstile.render(box, { sitekey: C.turnstileSiteKey, callback: t => { res(t); box.remove(); }, 'error-callback': () => { rej(mkErr('Check failed', { code: 'CAPTCHA' })); box.remove(); } });
     });
   }
   async function refreshSession(forceToken) {

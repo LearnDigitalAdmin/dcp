@@ -8,7 +8,7 @@ DCP.config = {
   brand: { logo: 'assets/brand/dcp-logo.png', party: 'DEMOCRACY FOR THE CITIZENS PARTY', slogan: 'SKIZA WAKENYA' },
   apiBase: '/api',
   googleClientId: '',                 // OAuth Web client id (Google Identity Services)
-  turnstileSiteKey: '',               // Cloudflare Turnstile site key (empty = skip widget)
+  turnstileSiteKey: '0x4AAAAAAGpRGrqJf9xVrwpB',             // Cloudflare Turnstile site key (public; empty = skip widget)
   // Public web identifiers, not secrets. Access is controlled by security rules, Auth and the API.
   firebase: {
     apiKey: 'AIzaSyBSgLmBXW1xzM7g7OuO4irTNAXo950Zmy0',
