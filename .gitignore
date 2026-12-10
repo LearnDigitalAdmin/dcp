@@ -1,0 +1,27 @@
+
+# Dependencies
+node_modules/
+
+# Env files and secrets
+.env
+.env.*
+*.env
+!.env.example
+.secret.local
+.runtimeconfig.json
+serviceAccount*.json
+*-firebase-adminsdk-*.json
+*.pem
+*.key
+
+# Firebase cache and logs
+.firebase/
+*-debug.log*
+
+# Build output, logs, OS files
+dist/
+build/
+coverage/
+*.log
+.DS_Store
+Thumbs.db
