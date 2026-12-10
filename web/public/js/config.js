@@ -7,7 +7,7 @@ DCP.config = {
   scope: { level: 'constituency', code: '168' },   // or { level:'county', code:'032' } or { level:'national' }
   brand: { logo: 'assets/brand/dcp-logo.png', party: 'DEMOCRACY FOR THE CITIZENS PARTY', slogan: 'SKIZA WAKENYA' },
   apiBase: '/api',
-  googleClientId: '',                 // OAuth Web client id (Google Identity Services)
+  googleClientId: '296111850266-jfjdkj0iqua7cnfd28ivlap1c0q3cta9.apps.googleusercontent.com',  // OAuth Web client id (Google Identity Services)
   turnstileSiteKey: '0x4AAAAAAGpRGrqJf9xVrwpB',             // Cloudflare Turnstile site key (public; empty = skip widget)
   // Public web identifiers, not secrets. Access is controlled by security rules, Auth and the API.
   firebase: {
