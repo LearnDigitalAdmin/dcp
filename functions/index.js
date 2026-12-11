@@ -1,4 +1,10 @@
 'use strict';
+/* DCP-QUIET-LOGS:BEGIN (managed by scripts/toggle-logs.js, do not edit) */
+(function () { var n = function () {}, keep = false, lg = console.log;
+  console.debug = console.info = console.trace = n;
+  console.log = function (a) { if (keep && typeof a === 'string' && (a.indexOf('{"severity":"WARNING"') === 0 || a.indexOf('{"severity":"ERROR"') === 0)) lg.apply(console, arguments); };
+  if (!keep) console.warn = console.error = n; })();
+/* DCP-QUIET-LOGS:END */
 const admin = require('firebase-admin');
 const { setGlobalOptions } = require('firebase-functions/v2');
 const { onRequest } = require('firebase-functions/v2/https');

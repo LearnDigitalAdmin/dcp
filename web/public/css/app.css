@@ -88,3 +88,4 @@ footer{margin-top:40px;padding:20px 0;border-top:1px solid var(--line);font-size
 }
 @media print{.demo,header,nav,.filters,.no-print{display:none!important}body{background:#fff;color:#000}}
 .note.r{text-align:left}
+.pwa{background:var(--g);color:#04120a;border-color:transparent;font-weight:800;white-space:nowrap}

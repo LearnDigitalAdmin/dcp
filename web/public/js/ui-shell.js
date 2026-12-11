@@ -37,6 +37,7 @@
       <div class="bar1">
         <a class="brand" href="#/">${D.logoImg('logo')}<span style="min-width:0"><b>SKIZA <i>${esc(brandName())}</i></b><small>${esc(D.config.brand.party)} · ${esc(D.config.brand.slogan)}</small></span></a>
         <nav class="tabs" id="tabs"></nav>
+        ${D.pwaBtn ? D.pwaBtn() : ''}
         <span class="sync" id="sync" data-act="syncPanel" role="button" tabindex="0"></span>
         ${s ? `<button class="btn xs" data-act="signOut" title="${esc(s.email || '')}">Sign out</button>` : ''}
       </div>

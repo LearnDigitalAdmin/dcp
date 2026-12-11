@@ -1,0 +1,716 @@
+diff --git a/functions/src/handlers/members.js b/functions/src/handlers/members.js
+index 2c18001..0191036 100644
+--- a/functions/src/handlers/members.js
++++ b/functions/src/handlers/members.js
+@@ -80,7 +80,7 @@ async function registerBatch(ctx, body) {
+       if (!isExists(e)) throw e;
+       const ex = (await col().doc(h).get()).data() || {};
+       if (ex.cid && ex.cid === it.cid) results.push({ cid: it.cid, status: 'ok', replayed: true }); // retry of a record whose first ack was lost
+-      else results.push({ cid: it.cid, status: 'duplicate', existing: { wardCode: ex.wardCode, regDate: ex.regDate, source: ex.source, linked: !!ex.uid } });
++      else results.push({ cid: it.cid, status: 'duplicate', existing: { name: ex.surname ? displayName(ex) : '', wardCode: ex.wardCode, regDate: ex.regDate, source: ex.source, status: ex.status, linked: !!ex.uid } });
+     }
+   }));
+   const ok = results.filter(r => r.status === 'ok' && !r.replayed).length;
+@@ -157,10 +157,16 @@ async function reconcile(ctx, body) {
+   const id = V.normId(body.idNo).value, dob = V.parseDob(body.dob);
+   if (!/^\d{7,10}$/.test(id) || !dob) throw E.badRequest('Check your ID number and date of birth');
+   const h = idHash(id), ref = col().doc(h), c = cipher();
++  await enforce(`reconid:${h.slice(0, 32)}`, 10, 86400); // caps guessing against one ID across many Google accounts
+   const snap = await ref.get(), m = snap.data();
+-  let okDob = false;
+-  if (snap.exists && m.status === 'active') { try { okDob = safeEqual(c.decrypt(m.dobEnc, h), dob); } catch (e) { okDob = false; } }
+-  if (okDob && flags.requirePhoneLast4) { try { okDob = safeEqual(c.decrypt(m.phoneEnc, h).slice(-4), String(body.last4 || '')); } catch (e) { okDob = false; } }
++  let okDob = false, yearOnly = false;
++  if (snap.exists && m.status === 'active') {
++    try { const stored = c.decrypt(m.dobEnc, h); yearOnly = stored.length === 4; okDob = V.dobMatches(stored, dob); } catch (e) { okDob = false; }
++  }
++  // A birth year is easy to guess, so a year-only record also needs the registered phone's last 4 digits (when one is on file).
++  if (okDob && (flags.requirePhoneLast4 || (yearOnly && m.phoneEnc))) {
++    try { okDob = safeEqual(c.decrypt(m.phoneEnc, h).slice(-4), String(body.last4 || '')); } catch (e) { okDob = false; }
++  }
+   t('lookup done', { recordFound: snap.exists, dobMatch: okDob });  // booleans only; the client still gets one generic answer
+   if (!okDob) return { status: 'no_match' };            // same answer for "no record" and "wrong DOB": no enumeration oracle
+   if (m.uid && m.uid !== user.uid) return { status: 'help' };
+diff --git a/functions/src/jobs/reconcile.js b/functions/src/jobs/reconcile.js
+index b5369c3..a294ddb 100644
+--- a/functions/src/jobs/reconcile.js
++++ b/functions/src/jobs/reconcile.js
+@@ -17,7 +17,7 @@ exports.run = async () => {
+   }
+   fixes['live/stats/total'] = total;
+   await rt.ref().update(fixes);
+-  const cutoff = Math.floor(Date.now() / 1000 / 3600) - 48;
++  const cutoff = Math.floor(Date.now() / 1000) - 2 * 86400;
+   const rl = await rt.ref('rl').once('value'); const del = {};
+   rl.forEach(k => { k.forEach(w => { if (+w.key < cutoff && k.key.indexOf(':') >= 0) del[`rl/${k.key}/${w.key}`] = null; }); });
+   if (Object.keys(del).length) await rt.ref().update(del);
+diff --git a/functions/src/lib/ratelimit.js b/functions/src/lib/ratelimit.js
+index 0ff2a1e..80c89de 100644
+--- a/functions/src/lib/ratelimit.js
++++ b/functions/src/lib/ratelimit.js
+@@ -5,7 +5,7 @@ const { E } = require('./errors');
+ const { keySafe } = require('../shared/validate');
+ 
+ async function hit(key, limit, windowSec) {
+-  const win = Math.floor(Date.now() / 1000 / windowSec);
++  const win = Math.floor(Date.now() / 1000 / windowSec) * windowSec; // window start (epoch s), so the nightly purge can age any window size
+   const ref = admin.database().ref(`rl/${keySafe(key)}/${win}`);
+   const res = await ref.transaction(n => (n || 0) + 1);
+   return res.snapshot.val() <= limit;
+diff --git a/functions/src/shared/validate.js b/functions/src/shared/validate.js
+index c678bd2..a65da97 100644
+--- a/functions/src/shared/validate.js
++++ b/functions/src/shared/validate.js
+@@ -26,13 +26,19 @@
+     const t = new Date(Date.UTC(y, m - 1, d));
+     return t.getUTCFullYear() === y && t.getUTCMonth() === m - 1 && t.getUTCDate() === d;
+   }
+-  /** Accepts dd/mm/yyyy, d-m-yy, yyyy-mm-dd, "14 May 1990", Excel serials, Date. Returns YYYY-MM-DD or null. */
++  /** Accepts ddmmyyyy, dd/mm/yyyy, d-m-yy, yyyy-mm-dd, "14 May 1990", Excel serials, Date. Returns YYYY-MM-DD or null. */
+   function parseDate(raw, today) {
+     if (raw == null || raw === '') return null;
+     today = today || new Date();
+     if (raw instanceof Date) return isNaN(raw) ? null : iso(raw);
+     const s = String(raw).trim();
+     let y, mo, d, m;
++    // digits only: ddmmyyyy. A spreadsheet number cell drops the leading zero (05051990 -> 5051990).
++    if (/^\d{8}$/.test(s) || (typeof raw === 'number' && /^\d{7}$/.test(s))) {
++      const t = s.padStart(8, '0');
++      d = +t.slice(0, 2); mo = +t.slice(2, 4); y = +t.slice(4);
++      return y >= 1900 && validYMD(y, mo, d) ? `${y}-${pad(mo)}-${pad(d)}` : null;
++    }
+     if (typeof raw === 'number' || /^\d{5}(\.\d+)?$/.test(s)) {
+       const n = Math.floor(Number(raw));
+       if (n < 10000 || n > 60000) return null;
+@@ -51,11 +57,20 @@
+     } else return null;
+     return validYMD(y, mo, d) ? `${y}-${pad(mo)}-${pad(d)}` : null;
+   }
+-  const parseDob = parseDate;
++  /** Date of birth: any parseDate format, or the birth year alone. Returns YYYY-MM-DD, YYYY or null. */
++  function parseDob(raw, today) {
++    const s = String(raw == null ? '' : raw).trim();
++    if (/^(19|20)\d{2}$/.test(s)) return +s <= (today || new Date()).getFullYear() ? s : null;
++    return parseDate(raw, today);
++  }
++  /** Does the date of birth a person typed match the stored one? A year-only record matches any date in that year;
++   *  a year alone never matches a record that holds the full date. */
++  const dobMatches = (stored, typed) => !!stored && !!typed && (stored === typed || (stored.length === 4 && typed.slice(0, 4) === stored));
+   function ageOn(dob, today) {
+     today = today || new Date();
+     const [y, m, d] = dob.split('-').map(Number);
+     let a = today.getFullYear() - y;
++    if (!m) return a; // year only
+     if (today.getMonth() + 1 < m || (today.getMonth() + 1 === m && today.getDate() < d)) a--;
+     return a;
+   }
+@@ -77,6 +92,28 @@
+   }
+   const keySafe = s => String(s).replace(/[.$#\[\]\/]/g, '_');
+ 
++  /** What the person entering data should do about each error code. */
++  const ADVICE = {
++    id_format: 'Check the ID card and type the 7 to 10 digits again.',
++    surname: 'Type the surname exactly as on the ID card (letters only).',
++    othernames: 'Type the other names exactly as on the ID card (letters only).',
++    dob_format: 'Use ddmmyyyy (e.g. 14051990) or just the birth year (1990).',
++    dob_range: 'Check the birth year on the ID card.',
++    under_18: 'Only adults can be registered. Confirm the date of birth on the ID card.',
++    sex: 'Choose M or F.',
++    phone_format: 'Use 07XX XXX XXX or 01XX XXX XXX, or leave it blank.',
++    phone_missing: 'Add a mobile number.',
++    ward_unknown: 'Pick the ward from the list.',
++    ward_ambiguous: 'Add the constituency, or pick the ward from the list.',
++    ward_out_of_scope: 'This ward is outside the area. Refer the person to their own ward.',
++    reg_date: 'Set a registration date between the opening date and today.'
++  };
++  const advise = errors => [...new Set((errors || []).map(e => ADVICE[e.c]).filter(Boolean))].join(' ');
++  function duplicateAdvice(existing) {
++    if (existing && existing.status === 'quarantined') return 'This record is on hold in a quarantined batch. Ask the root admin to restore it; do not register it again.';
++    return 'If it is the same person, nothing more is needed (they can sign in with Google to claim the record). If the ID was mistyped, correct it and save again. If it is a different person with this ID, report it to HQ.';
++  }
++
+   /** ctx: {today, geo, defaults:{wardCode, village, regDate}, minRegDate, requirePhone} */
+   function validateMember(rec, ctx) {
+     ctx = ctx || {};
+@@ -95,12 +132,12 @@
+     v.otherNames = normName(rec.otherNames); if (!v.otherNames) err('otherNames', 'othernames', 'Other names missing or invalid');
+ 
+     const dob = parseDob(rec.dob, today);
+-    if (!dob) err('dob', 'dob_format', 'Date of birth not understood (use dd/mm/yyyy)');
++    if (!dob) err('dob', 'dob_format', 'Date of birth not understood (use ddmmyyyy or just the year)');
+     else {
+       const a = ageOn(dob, today);
+       if (a < 18) err('dob', 'under_18', 'Must be 18 or older');
+       else if (a > 110) err('dob', 'dob_range', 'Date of birth out of range');
+-      else v.dob = dob;
++      else { v.dob = dob; if (dob.length === 4) warn('dob', 'dob_year_only', 'Only the birth year was recorded'); }
+     }
+     v.sex = normSex(rec.sex); if (!v.sex) err('sex', 'sex', 'Sex must be M or F');
+ 
+@@ -134,5 +171,5 @@
+     return { ok: errors.length === 0, errors, warnings, value: v };
+   }
+ 
+-  return { iso, normId, normPhone, parseDate, parseDob, ageOn, isYouth, normName, normSex, normBool, normVillage, keySafe, validateMember };
++  return { iso, normId, normPhone, parseDate, parseDob, dobMatches, advise, duplicateAdvice, ageOn, isYouth, normName, normSex, normBool, normVillage, keySafe, validateMember };
+ });
+diff --git a/functions/test/shared.test.js b/functions/test/shared.test.js
+index dc7b7f3..4e8d3e5 100644
+--- a/functions/test/shared.test.js
++++ b/functions/test/shared.test.js
+@@ -86,3 +86,22 @@ test('kill switches', () => {
+   assert.throws(() => flags.guard(flags.merge({ readOnly: true }), { mutating: true, role: 'special' }), /read-only/);
+   assert.throws(() => flags.guard(flags.merge({ lockdown: true }), { role: 'special' }), /lockdown/);
+ });
++test('date of birth: ddmmyyyy, year only, matching', () => {
++  assert.equal(V.parseDate('14051990', T), '1990-05-14');
++  assert.equal(V.parseDate(5051990, T), '1990-05-05');       // spreadsheet dropped the leading zero
++  assert.equal(V.parseDate('31021990', T), null);
++  assert.equal(V.parseDob('1990', T), '1990');
++  assert.equal(V.parseDob(1990, T), '1990');
++  assert.equal(V.parseDob('2031', T), null);
++  assert.equal(V.parseDate('1990', T), null);                // a registration date still needs the full date
++  assert.equal(V.ageOn('1990', T), 36);
++  const r = V.validateMember({ ...good, dob: '1990' }, { geo, today: T });
++  assert.ok(r.ok); assert.equal(r.value.dob, '1990'); assert.ok(r.warnings.some(w => w.c === 'dob_year_only'));
++  assert.equal(V.validateMember({ ...good, dob: '2012' }, { geo, today: T }).errors[0].c, 'under_18');
++  assert.ok(V.dobMatches('1990', '1990-05-14') && V.dobMatches('1990', '1990'));
++  assert.ok(!V.dobMatches('1990-05-14', '1990') && !V.dobMatches('1990', '1991-01-01'));
++});
++test('every validation error code has a recommended action', () => {
++  const r = V.validateMember({ idNo: '1', surname: '', otherNames: '', dob: 'x', sex: '', phone: '1', ward: 'zzz', regDate: '2031-01-01' }, { geo, today: T });
++  r.errors.forEach(e => assert.ok(V.advise([e]), e.c));
++});
+diff --git a/shared/validate.js b/shared/validate.js
+index c678bd2..a65da97 100644
+--- a/shared/validate.js
++++ b/shared/validate.js
+@@ -26,13 +26,19 @@
+     const t = new Date(Date.UTC(y, m - 1, d));
+     return t.getUTCFullYear() === y && t.getUTCMonth() === m - 1 && t.getUTCDate() === d;
+   }
+-  /** Accepts dd/mm/yyyy, d-m-yy, yyyy-mm-dd, "14 May 1990", Excel serials, Date. Returns YYYY-MM-DD or null. */
++  /** Accepts ddmmyyyy, dd/mm/yyyy, d-m-yy, yyyy-mm-dd, "14 May 1990", Excel serials, Date. Returns YYYY-MM-DD or null. */
+   function parseDate(raw, today) {
+     if (raw == null || raw === '') return null;
+     today = today || new Date();
+     if (raw instanceof Date) return isNaN(raw) ? null : iso(raw);
+     const s = String(raw).trim();
+     let y, mo, d, m;
++    // digits only: ddmmyyyy. A spreadsheet number cell drops the leading zero (05051990 -> 5051990).
++    if (/^\d{8}$/.test(s) || (typeof raw === 'number' && /^\d{7}$/.test(s))) {
++      const t = s.padStart(8, '0');
++      d = +t.slice(0, 2); mo = +t.slice(2, 4); y = +t.slice(4);
++      return y >= 1900 && validYMD(y, mo, d) ? `${y}-${pad(mo)}-${pad(d)}` : null;
++    }
+     if (typeof raw === 'number' || /^\d{5}(\.\d+)?$/.test(s)) {
+       const n = Math.floor(Number(raw));
+       if (n < 10000 || n > 60000) return null;
+@@ -51,11 +57,20 @@
+     } else return null;
+     return validYMD(y, mo, d) ? `${y}-${pad(mo)}-${pad(d)}` : null;
+   }
+-  const parseDob = parseDate;
++  /** Date of birth: any parseDate format, or the birth year alone. Returns YYYY-MM-DD, YYYY or null. */
++  function parseDob(raw, today) {
++    const s = String(raw == null ? '' : raw).trim();
++    if (/^(19|20)\d{2}$/.test(s)) return +s <= (today || new Date()).getFullYear() ? s : null;
++    return parseDate(raw, today);
++  }
++  /** Does the date of birth a person typed match the stored one? A year-only record matches any date in that year;
++   *  a year alone never matches a record that holds the full date. */
++  const dobMatches = (stored, typed) => !!stored && !!typed && (stored === typed || (stored.length === 4 && typed.slice(0, 4) === stored));
+   function ageOn(dob, today) {
+     today = today || new Date();
+     const [y, m, d] = dob.split('-').map(Number);
+     let a = today.getFullYear() - y;
++    if (!m) return a; // year only
+     if (today.getMonth() + 1 < m || (today.getMonth() + 1 === m && today.getDate() < d)) a--;
+     return a;
+   }
+@@ -77,6 +92,28 @@
+   }
+   const keySafe = s => String(s).replace(/[.$#\[\]\/]/g, '_');
+ 
++  /** What the person entering data should do about each error code. */
++  const ADVICE = {
++    id_format: 'Check the ID card and type the 7 to 10 digits again.',
++    surname: 'Type the surname exactly as on the ID card (letters only).',
++    othernames: 'Type the other names exactly as on the ID card (letters only).',
++    dob_format: 'Use ddmmyyyy (e.g. 14051990) or just the birth year (1990).',
++    dob_range: 'Check the birth year on the ID card.',
++    under_18: 'Only adults can be registered. Confirm the date of birth on the ID card.',
++    sex: 'Choose M or F.',
++    phone_format: 'Use 07XX XXX XXX or 01XX XXX XXX, or leave it blank.',
++    phone_missing: 'Add a mobile number.',
++    ward_unknown: 'Pick the ward from the list.',
++    ward_ambiguous: 'Add the constituency, or pick the ward from the list.',
++    ward_out_of_scope: 'This ward is outside the area. Refer the person to their own ward.',
++    reg_date: 'Set a registration date between the opening date and today.'
++  };
++  const advise = errors => [...new Set((errors || []).map(e => ADVICE[e.c]).filter(Boolean))].join(' ');
++  function duplicateAdvice(existing) {
++    if (existing && existing.status === 'quarantined') return 'This record is on hold in a quarantined batch. Ask the root admin to restore it; do not register it again.';
++    return 'If it is the same person, nothing more is needed (they can sign in with Google to claim the record). If the ID was mistyped, correct it and save again. If it is a different person with this ID, report it to HQ.';
++  }
++
+   /** ctx: {today, geo, defaults:{wardCode, village, regDate}, minRegDate, requirePhone} */
+   function validateMember(rec, ctx) {
+     ctx = ctx || {};
+@@ -95,12 +132,12 @@
+     v.otherNames = normName(rec.otherNames); if (!v.otherNames) err('otherNames', 'othernames', 'Other names missing or invalid');
+ 
+     const dob = parseDob(rec.dob, today);
+-    if (!dob) err('dob', 'dob_format', 'Date of birth not understood (use dd/mm/yyyy)');
++    if (!dob) err('dob', 'dob_format', 'Date of birth not understood (use ddmmyyyy or just the year)');
+     else {
+       const a = ageOn(dob, today);
+       if (a < 18) err('dob', 'under_18', 'Must be 18 or older');
+       else if (a > 110) err('dob', 'dob_range', 'Date of birth out of range');
+-      else v.dob = dob;
++      else { v.dob = dob; if (dob.length === 4) warn('dob', 'dob_year_only', 'Only the birth year was recorded'); }
+     }
+     v.sex = normSex(rec.sex); if (!v.sex) err('sex', 'sex', 'Sex must be M or F');
+ 
+@@ -134,5 +171,5 @@
+     return { ok: errors.length === 0, errors, warnings, value: v };
+   }
+ 
+-  return { iso, normId, normPhone, parseDate, parseDob, ageOn, isYouth, normName, normSex, normBool, normVillage, keySafe, validateMember };
++  return { iso, normId, normPhone, parseDate, parseDob, dobMatches, advise, duplicateAdvice, ageOn, isYouth, normName, normSex, normBool, normVillage, keySafe, validateMember };
+ });
+diff --git a/web/public/js/adapters/local.js b/web/public/js/adapters/local.js
+index a9bebc0..8341b05 100644
+--- a/web/public/js/adapters/local.js
++++ b/web/public/js/adapters/local.js
+@@ -119,11 +119,12 @@
+     },
+     subscribe(cb) { const f = () => cb(); D.bus.on('data', f); return () => {}; },
+     /* ---- member journeys ---- */
+-    async reconcile({ idNo, dob }) {
++    async reconcile({ idNo, dob, last4 }) {
+       await lat(); const fl = flags(); if (fl.kill.selfRegister || fl.lockdown) throw err('FEATURE_OFF', 503, 'Registration is paused by HQ');
+       const id = V.normId(idNo).value, d = V.parseDob(dob); if (!/^\d{7,10}$/.test(id) || !d) throw err('BAD_REQUEST', 400, 'Check your ID number and date of birth');
+       const m = idx.get(id);
+-      if (!m || m.status !== 'active' || m.dob !== d) return { status: 'no_match' };
++      if (!m || m.status !== 'active' || !V.dobMatches(m.dob, d)) return { status: 'no_match' };
++      if ((fl.requirePhoneLast4 || (m.dob.length === 4 && m.phone)) && m.phone.slice(-4) !== String(last4 || '')) return { status: 'no_match' };
+       if (m.uid && m.uid !== D.state.session.uid) return { status: 'help' };
+       m.uid = D.state.session.uid; m.linkedAt = Date.now();
+       if (!added.find(a => a.id === m.id)) added.push(m); persist();
+@@ -170,7 +171,7 @@
+         const r = V.validateMember(it, { geo: geo(), defaults: meta.defaults || {} });
+         if (!r.ok) { results.push({ cid: it.cid, status: 'invalid', errors: r.errors }); continue; }
+         const ex = idx.get(r.value.idNo);
+-        if (ex) { results.push(ex.cid && ex.cid === it.cid ? { cid: it.cid, status: 'ok', replayed: true } : { cid: it.cid, status: 'duplicate', existing: { wardCode: ex.wardCode, regDate: ex.regDate, source: ex.source, linked: !!ex.uid } }); continue; }
++        if (ex) { results.push(ex.cid && ex.cid === it.cid ? { cid: it.cid, status: 'ok', replayed: true } : { cid: it.cid, status: 'duplicate', existing: { name: dn(ex), wardCode: ex.wardCode, regDate: ex.regDate, source: ex.source, status: ex.status, linked: !!ex.uid } }); continue; }
+         const m = { id: h53(r.value.idNo), cid: it.cid, ...r.value, source: meta.source || 'admin', registrar: reg, batchId: meta.batchId || null, sheetNo: it.sheetNo || meta.sheetNo || null, rowNo: it.rowNo || null, status: 'active', uid: null, createdAt: Date.now() };
+         M.push(m); added.push(m); idx.set(m.idNo, m); ok++; results.push({ cid: it.cid, status: 'ok', warnings: r.warnings });
+       }
+diff --git a/web/public/js/outbox.js b/web/public/js/outbox.js
+index 5fd8d82..65cb983 100644
+--- a/web/public/js/outbox.js
++++ b/web/public/js/outbox.js
+@@ -1,11 +1,13 @@
+ /* Offline-first outbox for member registration (admin sheet, Excel import).
+  * Records are written to IndexedDB BEFORE any network call, survive refresh/crash, retry with backoff + jitter,
+- * are idempotent (client record id `cid` = server dedupe key) and are only removed after the server acknowledges them.
+- * After acknowledgement the personal data is wiped from the device; only a masked summary remains for the screen. */
++ * are idempotent (client record id `cid` = server dedupe key). A saved record is removed from the device (and the list)
++ * as soon as the server acknowledges it. Duplicates and rejected records stay until the operator fixes or dismisses them. */
+ (function () {
+   const D = window.DCP;
+   const DBN = 'dcp-outbox', ST = 'items', BATCH = 25;
+-  let dbp = null, mem = new Map(), busy = false, timer = null;
++  let dbp = null, mem = new Map(), busy = false, timer = null, saved = 0;
++  const waiters = new Map(); // cid -> resolve, for callers that want the server's verdict on one record
++  const answer = items => items.forEach(i => { const w = waiters.get(i.cid); if (w) { waiters.delete(i.cid); w(i); } });
+ 
+   function open() {
+     if (dbp) return dbp;
+@@ -40,14 +42,28 @@
+       D.bus.emit('outbox'); Outbox.kick(); return rows.length;
+     },
+     list: all,
++    /** Wait for the server's verdict on one record. Resolves null when offline or after `ms`; the record stays queued. */
++    settle(cid, ms) {
++      if (!D.net.online()) return Promise.resolve(null);
++      return new Promise(res => {
++        const t = setTimeout(() => { waiters.delete(cid); res(null); }, ms);
++        waiters.set(cid, i => { clearTimeout(t); res(i); });
++        Outbox.kick();
++      });
++    },
+     async remove(cid) { const db = await open(); if (!db) mem.delete(cid); else await tx('readwrite', s => { s.delete(cid); }); D.bus.emit('outbox'); },
+     async counts() {
+-      const l = await all(), c = { pending: 0, syncing: 0, synced: 0, duplicate: 0, rejected: 0, total: l.length };
++      const l = await all(), c = { pending: 0, syncing: 0, synced: saved, duplicate: 0, rejected: 0, total: l.length };
+       l.forEach(i => { c[i.status] = (c[i.status] || 0) + 1; });
+       return c;
+     },
+-    async clearDone() { const l = await all(); const keep = l.filter(i => ['pending', 'syncing'].includes(i.status)); const db = await open(); if (!db) { mem = new Map(keep.map(i => [i.cid, i])); } else await tx('readwrite', s => { l.filter(i => !keep.includes(i)).forEach(i => s.delete(i.cid)); }); D.bus.emit('outbox'); },
+-    async retryFailed() { const l = (await all()).filter(i => i.status === 'rejected' && i.err === 'net'); l.forEach(i => { i.status = 'pending'; i.nextAt = 0; }); await put(l); Outbox.kick(); },
++    /** Drop everything that is not waiting to be sent (duplicates and rejects the operator has dealt with). */
++    async clearDone() {
++      const done = (await all()).filter(i => !['pending', 'syncing'].includes(i.status));
++      const db = await open();
++      if (!db) done.forEach(i => mem.delete(i.cid)); else await tx('readwrite', s => { done.forEach(i => s.delete(i.cid)); });
++      D.bus.emit('outbox');
++    },
+     kick() { clearTimeout(timer); timer = setTimeout(Outbox.sync, 30); },
+     async sync() {
+       if (busy) return;
+@@ -65,7 +81,7 @@
+             catch (e) {
+               const auth = e && (e.status === 401 || e.code === 'UNAUTHENTICATED'), off = e && ['FEATURE_OFF', 'LOCKDOWN', 'READ_ONLY'].includes(e.code);
+               group.forEach(i => { i.status = 'pending'; i.attempts++; i.err = auth ? 'auth' : off ? 'paused' : 'net'; i.nextAt = Date.now() + (auth || off ? 30000 : Math.min(300000, 2000 * Math.pow(2, Math.min(i.attempts, 7))) + Math.random() * 1500); });
+-              await put(group); D.bus.emit('outbox'); busy = false; Outbox.schedule(); return;
++              await put(group); D.bus.emit('outbox'); answer(group); busy = false; Outbox.schedule(); return;
+             }
+             const m = new Map(res.results.map(r => [r.cid, r]));
+             group.forEach(i => {
+@@ -73,9 +89,13 @@
+               if (!r) { i.status = 'pending'; i.attempts++; i.nextAt = Date.now() + 5000; return; }
+               i.status = r.status === 'ok' ? 'synced' : r.status === 'duplicate' ? 'duplicate' : 'rejected';
+               i.result = r; i.err = null;
+-              if (i.status !== 'rejected') i.payload = { surname: '', otherNames: '', idNo: '' }; // wipe personal data once acknowledged
+             });
+-            await put(group); D.bus.emit('outbox');
++            const done = group.filter(i => i.status === 'synced'), keep = group.filter(i => i.status !== 'synced');
++            saved += done.length;
++            await put(keep);
++            const db = await open();
++            if (!db) done.forEach(i => mem.delete(i.cid)); else await tx('readwrite', s => { done.forEach(i => s.delete(i.cid)); });
++            D.bus.emit('outbox'); answer(group);
+           }
+         }
+       } finally { busy = false; Outbox.schedule(); }
+@@ -86,5 +106,7 @@
+   window.addEventListener('offline', () => D.bus.emit('net'));
+   document.addEventListener('visibilitychange', () => { if (!document.hidden) Outbox.kick(); });
+   D.outbox = Outbox;
++  // entries acknowledged by an earlier app version are still stored: remove them
++  all().then(async l => { const old = l.filter(i => i.status === 'synced'); for (const i of old) await Outbox.remove(i.cid); }).catch(() => { });
+   Outbox.schedule();
+ })();
+diff --git a/web/public/js/shared/validate.js b/web/public/js/shared/validate.js
+index c678bd2..a65da97 100644
+--- a/web/public/js/shared/validate.js
++++ b/web/public/js/shared/validate.js
+@@ -26,13 +26,19 @@
+     const t = new Date(Date.UTC(y, m - 1, d));
+     return t.getUTCFullYear() === y && t.getUTCMonth() === m - 1 && t.getUTCDate() === d;
+   }
+-  /** Accepts dd/mm/yyyy, d-m-yy, yyyy-mm-dd, "14 May 1990", Excel serials, Date. Returns YYYY-MM-DD or null. */
++  /** Accepts ddmmyyyy, dd/mm/yyyy, d-m-yy, yyyy-mm-dd, "14 May 1990", Excel serials, Date. Returns YYYY-MM-DD or null. */
+   function parseDate(raw, today) {
+     if (raw == null || raw === '') return null;
+     today = today || new Date();
+     if (raw instanceof Date) return isNaN(raw) ? null : iso(raw);
+     const s = String(raw).trim();
+     let y, mo, d, m;
++    // digits only: ddmmyyyy. A spreadsheet number cell drops the leading zero (05051990 -> 5051990).
++    if (/^\d{8}$/.test(s) || (typeof raw === 'number' && /^\d{7}$/.test(s))) {
++      const t = s.padStart(8, '0');
++      d = +t.slice(0, 2); mo = +t.slice(2, 4); y = +t.slice(4);
++      return y >= 1900 && validYMD(y, mo, d) ? `${y}-${pad(mo)}-${pad(d)}` : null;
++    }
+     if (typeof raw === 'number' || /^\d{5}(\.\d+)?$/.test(s)) {
+       const n = Math.floor(Number(raw));
+       if (n < 10000 || n > 60000) return null;
+@@ -51,11 +57,20 @@
+     } else return null;
+     return validYMD(y, mo, d) ? `${y}-${pad(mo)}-${pad(d)}` : null;
+   }
+-  const parseDob = parseDate;
++  /** Date of birth: any parseDate format, or the birth year alone. Returns YYYY-MM-DD, YYYY or null. */
++  function parseDob(raw, today) {
++    const s = String(raw == null ? '' : raw).trim();
++    if (/^(19|20)\d{2}$/.test(s)) return +s <= (today || new Date()).getFullYear() ? s : null;
++    return parseDate(raw, today);
++  }
++  /** Does the date of birth a person typed match the stored one? A year-only record matches any date in that year;
++   *  a year alone never matches a record that holds the full date. */
++  const dobMatches = (stored, typed) => !!stored && !!typed && (stored === typed || (stored.length === 4 && typed.slice(0, 4) === stored));
+   function ageOn(dob, today) {
+     today = today || new Date();
+     const [y, m, d] = dob.split('-').map(Number);
+     let a = today.getFullYear() - y;
++    if (!m) return a; // year only
+     if (today.getMonth() + 1 < m || (today.getMonth() + 1 === m && today.getDate() < d)) a--;
+     return a;
+   }
+@@ -77,6 +92,28 @@
+   }
+   const keySafe = s => String(s).replace(/[.$#\[\]\/]/g, '_');
+ 
++  /** What the person entering data should do about each error code. */
++  const ADVICE = {
++    id_format: 'Check the ID card and type the 7 to 10 digits again.',
++    surname: 'Type the surname exactly as on the ID card (letters only).',
++    othernames: 'Type the other names exactly as on the ID card (letters only).',
++    dob_format: 'Use ddmmyyyy (e.g. 14051990) or just the birth year (1990).',
++    dob_range: 'Check the birth year on the ID card.',
++    under_18: 'Only adults can be registered. Confirm the date of birth on the ID card.',
++    sex: 'Choose M or F.',
++    phone_format: 'Use 07XX XXX XXX or 01XX XXX XXX, or leave it blank.',
++    phone_missing: 'Add a mobile number.',
++    ward_unknown: 'Pick the ward from the list.',
++    ward_ambiguous: 'Add the constituency, or pick the ward from the list.',
++    ward_out_of_scope: 'This ward is outside the area. Refer the person to their own ward.',
++    reg_date: 'Set a registration date between the opening date and today.'
++  };
++  const advise = errors => [...new Set((errors || []).map(e => ADVICE[e.c]).filter(Boolean))].join(' ');
++  function duplicateAdvice(existing) {
++    if (existing && existing.status === 'quarantined') return 'This record is on hold in a quarantined batch. Ask the root admin to restore it; do not register it again.';
++    return 'If it is the same person, nothing more is needed (they can sign in with Google to claim the record). If the ID was mistyped, correct it and save again. If it is a different person with this ID, report it to HQ.';
++  }
++
+   /** ctx: {today, geo, defaults:{wardCode, village, regDate}, minRegDate, requirePhone} */
+   function validateMember(rec, ctx) {
+     ctx = ctx || {};
+@@ -95,12 +132,12 @@
+     v.otherNames = normName(rec.otherNames); if (!v.otherNames) err('otherNames', 'othernames', 'Other names missing or invalid');
+ 
+     const dob = parseDob(rec.dob, today);
+-    if (!dob) err('dob', 'dob_format', 'Date of birth not understood (use dd/mm/yyyy)');
++    if (!dob) err('dob', 'dob_format', 'Date of birth not understood (use ddmmyyyy or just the year)');
+     else {
+       const a = ageOn(dob, today);
+       if (a < 18) err('dob', 'under_18', 'Must be 18 or older');
+       else if (a > 110) err('dob', 'dob_range', 'Date of birth out of range');
+-      else v.dob = dob;
++      else { v.dob = dob; if (dob.length === 4) warn('dob', 'dob_year_only', 'Only the birth year was recorded'); }
+     }
+     v.sex = normSex(rec.sex); if (!v.sex) err('sex', 'sex', 'Sex must be M or F');
+ 
+@@ -134,5 +171,5 @@
+     return { ok: errors.length === 0, errors, warnings, value: v };
+   }
+ 
+-  return { iso, normId, normPhone, parseDate, parseDob, ageOn, isYouth, normName, normSex, normBool, normVillage, keySafe, validateMember };
++  return { iso, normId, normPhone, parseDate, parseDob, dobMatches, advise, duplicateAdvice, ageOn, isYouth, normName, normSex, normBool, normVillage, keySafe, validateMember };
+ });
+diff --git a/web/public/js/ui-admin.js b/web/public/js/ui-admin.js
+index 5d643a5..d5b0988 100644
+--- a/web/public/js/ui-admin.js
++++ b/web/public/js/ui-admin.js
+@@ -75,7 +75,7 @@
+     const r = V.validateMember(rec, { geo: geo(), defaults: defaults(), requirePhone: false });
+     const errs = r.errors.map(e => e.f === 'ward' && !rec.wardCode ? { f: 'ward', m: 'Pick the default ward first' } : e);
+     const nid = V.normId(rec.idNo).value, at = nid && RD.seen.get(nid);
+-    if (at) errs.push({ f: 'idNo', m: `This ID was already entered on this device (${at})` });
++    if (at) errs.push({ f: 'idNo', m: `This ID was already entered on this device (${at}). Check the ID card; if it is the same person, skip this row.` });
+     return { r, errs };
+   }
+   function refreshCtx() {
+@@ -96,10 +96,10 @@
+       <div class="card mt" id="re">
+         <div class="row between"><h3>New member</h3><span class="pill info" id="re_pos"></span></div>
+         <div class="g2 mt">
+-          ${txt('idNo', 'ID NO', 'inputmode="numeric" maxlength="9" aria-label="ID number"')}
++          ${txt('idNo', 'ID NO', 'inputmode="numeric" maxlength="10" aria-label="ID number"')}
+           ${txt('surname', 'SURNAME', 'style="text-transform:uppercase"')}
+           ${txt('otherNames', 'OTHER NAMES', 'style="text-transform:uppercase"')}
+-          ${txt('dob', 'DATE OF BIRTH', 'inputmode="numeric" placeholder="dd/mm/yyyy" maxlength="10" data-input="maskDob"')}
++          ${txt('dob', 'DATE OF BIRTH', 'inputmode="numeric" placeholder="ddmmyyyy or yyyy" maxlength="10" data-input="maskDob"')}
+           <div><label class="f" ${mt}>SEX</label><select data-f="sex" data-change="fieldCheck"><option value=""></option><option>M</option><option>F</option></select><div class="rowmsg" data-e="sex"></div></div>
+           <div><label class="f" ${mt}>PWD</label><label class="row" style="gap:8px;padding:9px 0"><input data-f="pwd" type="checkbox" style="width:auto"> Person with disability <span class="mut sm">(Tab to reach)</span></label></div>
+           ${txt('phone', 'MOBILE NO', 'inputmode="tel" placeholder="07XX…" maxlength="14" enterkeyhint="done"')}
+@@ -115,11 +115,10 @@
+   async function obxHTML() {
+     const el = $('#obx'); if (!el) return;
+     const l = (await D.outbox.list()).sort((a, b) => b.ts - a.ts), c = await D.outbox.counts();
+-    const pill = i => ({ pending: '<span class="pill warn">waiting to send</span>', syncing: '<span class="pill info">sending…</span>', synced: '<span class="pill ok">saved ✓</span>', duplicate: '<span class="pill info">already on file</span>', rejected: '<span class="pill bad">fix needed</span>' }[i.status]);
+-    el.innerHTML = `<div class="row between"><h3>Recent entries · saved on this device → server</h3><div class="row"><span class="pill ok">${c.synced} saved</span><span class="pill warn">${c.pending + c.syncing} waiting</span><span class="pill info">${c.duplicate} on file</span><span class="pill bad">${c.rejected} fix</span></div></div>
+-      ${!D.net.online() ? '<div class="note r mt">Offline: entries are stored safely on this device and will upload automatically when you are back online. Do not clear browser data.</div>' : ''}
+-      <div class="mt" style="max-height:300px;overflow:auto">${l.slice(0, 40).map(i => `<div class="rank" style="grid-template-columns:1fr auto"><span>${esc(i.label || 'Record')} <span class="mut sm">${esc(i.idMask)}${i.ref ? ' · ' + esc(i.ref) : ''}</span>${i.result && i.result.errors ? `<div class="rowmsg">${esc(i.result.errors.map(e => e.m).join('; '))}</div>` : ''}${i.status === 'duplicate' ? '<div class="mut sm">This ID is already registered, so nothing changed.</div>' : ''}</span><span class="row" style="gap:6px">${i.status === 'rejected' && i.payload && i.payload.idNo ? `<button class="btn xs" data-act="fixItem" data-cid="${esc(i.cid)}">Fix</button>` : ''}${pill(i)}</span></div>`).join('') || '<p class="mut">Nothing saved yet.</p>'}</div>
+-      <div class="row mt"><button class="btn xs" data-act="syncNow">Sync now</button><button class="btn xs" data-act="clearDone">Clear finished</button></div>`;
++    el.innerHTML = `<div class="row between"><h3>Waiting and problem entries</h3><div class="row"><span class="pill ok">${c.synced} saved</span><span class="pill warn">${c.pending + c.syncing} waiting</span><span class="pill bad">${c.duplicate} on file</span><span class="pill bad">${c.rejected} fix</span></div></div>
++      ${!D.net.online() ? '<div class="note r mt">Offline: entries are stored safely on this device. They upload and are checked for duplicates when you are back online. Do not clear browser data.</div>' : ''}
++      <div class="mt" style="max-height:300px;overflow:auto">${l.slice(0, 40).map(i => D.syncRow(i, true)).join('') || '<p class="mut">Nothing waiting. Saved records leave this list automatically.</p>'}</div>
++      <div class="row mt"><button class="btn xs" data-act="syncNow">Sync now</button><button class="btn xs" data-act="clearDone">Dismiss all problems</button></div>`;
+   }
+   D.bus.on('outbox', () => { if (D.curPath === '/admin/register') obxHTML(); });
+   D.bus.on('net', () => { if (D.curPath === '/admin/register') { obxHTML(); const b = $('#offbtn'); if (b) b.textContent = D.state.forceOffline ? '📶 Go back online' : '✈️ Simulate offline'; } });
+@@ -172,10 +171,28 @@
+         const el = first ? fld(first) : by.ward ? $('#t_ward') : by.regDate ? $('#t_date') : null; el && el.focus();
+         D.toast(`Fix ${Object.keys(by).length} field${Object.keys(by).length > 1 ? 's' : ''} first`, true); return;
+       }
++      const nid = V.normId(rec.idNo).value;
++      if ((await D.outbox.list()).some(i => i.payload && V.normId(i.payload.idNo).value === nid && ['pending', 'syncing'].includes(i.status))) {
++        setErr('idNo', 'This ID is already waiting to be sent'); note('➜ Nothing to do for the earlier entry. If this is a different person, check the ID card.', 'r'); fld('idNo').focus(); return;
++      }
+       if (!RD.batchId) RD.batchId = 'SH' + Date.now().toString(36).toUpperCase();
+-      const d = defaults();
+-      await D.outbox.add([rec], { source: 'admin', batchId: RD.batchId, sheetNo: RD.sheetNo, defaults: d });
+-      const at = `sheet ${RD.sheetNo} row ${RD.rowNo}`; RD.seen.set(V.normId(rec.idNo).value, at);
++      rec.cid = D.uuid();
++      await D.outbox.add([rec], { source: 'admin', batchId: RD.batchId, sheetNo: RD.sheetNo, defaults: defaults() });
++      // online: wait for the server's verdict so a duplicate or invalid record is reported while the form is still filled
++      if (D.net.online()) note('Checking with the server…', '');
++      const form = $('#re'); if (form && D.net.online()) form.inert = true; // nothing typed now may be wiped by the reply
++      let verdict;
++      try { verdict = await D.outbox.settle(rec.cid, 12000); } finally { if (form) form.inert = false; }
++      if (verdict && (verdict.status === 'duplicate' || verdict.status === 'rejected')) {
++        const p = D.syncProblem(verdict);
++        await D.outbox.remove(verdict.cid);
++        if (verdict.status === 'duplicate') setErr('idNo', 'Already registered');
++        else (verdict.result.errors || []).forEach(x => setErr(x.f, x.m));
++        note(`<b>Not saved.</b> ${esc(p.what)}<br>➜ ${esc(p.todo)}`, 'r');
++        D.toast(verdict.status === 'duplicate' ? 'Already on file' : 'The server rejected this record', true);
++        const el = fld('idNo'); el && el.focus(); return;
++      }
++      const at = `sheet ${RD.sheetNo} row ${RD.rowNo}`; RD.seen.set(nid, at);
+       const warns = r.warnings.filter(w => w.c !== 'phone_missing').map(w => w.m);
+       let msg = `Saved ✓ ${at}`;
+       if (RD.fix) { RD.sheetNo = RD.fix.sheet; RD.rowNo = RD.fix.row; RD.fix = null; RD.batchId = ''; }
+@@ -183,20 +200,21 @@
+       else RD.rowNo++;
+       blank(); putPos();
+       note(warns.length ? esc(warns.join(' · ')) : '', 'y');
+-      D.toast(msg + (D.net.online() ? '' : ' · will send when online'));
++      D.toast(verdict && verdict.status === 'synced' ? msg : msg.replace('Saved ✓', 'Queued') + ' · will send and be checked when the connection allows');
+       const t = fld('idNo'); t && t.focus();
+     } finally { RD.busy = false; const b = $('#re_save'); if (b) b.disabled = false; }
+   });
+   D.act('fixItem', async el => {       // load a rejected entry back into the form so it can be corrected and re-saved
+     const it = (await D.outbox.list()).find(x => x.cid === el.dataset.cid); if (!it || !it.payload || !it.payload.idNo) return;
++    if (D.curPath !== '/admin/register') return;
+     if (FIELDS.some(f => f !== 'wardCode' && gv(f)) && !confirm('Replace what you are typing with this entry?')) return;
+     const p = it.payload; if (!RD.fix) RD.fix = { sheet: RD.sheetNo, row: RD.rowNo };
+     await D.outbox.remove(it.cid); RD.seen.delete(V.normId(p.idNo).value);
+     blank(); ['idNo', 'surname', 'otherNames', 'dob', 'sex', 'phone', 'pwd'].forEach(f => sv(f, p[f]));
+     if (p.wardCode && p.wardCode !== RD.wardCode) { sv('wardCode', p.wardCode); const dt = $('#re_ward'); if (dt) dt.open = true; }
+     if (p.sheetNo) RD.sheetNo = p.sheetNo; if (p.rowNo) RD.rowNo = Math.min(ROWS, p.rowNo); RD.batchId = ''; putPos();
+-    const errs = it.result && it.result.errors ? it.result.errors.map(x => x.m).join('; ') : '';
+-    note(`Fixing ${esc(it.label || 'entry')}${errs ? ': ' + esc(errs) : ''}. Save to resend, or Clear to cancel.`, 'r');
++    const pr = D.syncProblem(it);
++    note(`Fixing ${esc(it.label || 'entry')}${pr ? ': ' + esc(pr.what) + '<br>➜ ' + esc(pr.todo) : ''}<br>Save to resend, or Clear to cancel.`, 'r');
+     const t = fld('idNo'); t && t.focus();
+   });
+ 
+diff --git a/web/public/js/ui-public.js b/web/public/js/ui-public.js
+index ab0b680..0157679 100644
+--- a/web/public/js/ui-public.js
++++ b/web/public/js/ui-public.js
+@@ -62,8 +62,9 @@
+     if (J.step === 'signin' || !J.step) return `${stepper(1)}<div class="card glow c"><h2 style="margin-top:0">Join Skiza ${esc(D.geo.scopeName().replace(/ (Constituency|County)$/i, ''))}</h2><p class="mut">Sign in with your Google account to start. We never post anything for you.</p><div class="mt"><button class="gbtn" data-act="gsign">${GBTN} Continue with Google</button></div>${D.config.mode === 'demo' ? '<p class="mut sm mt">Demo: a pretend Google chooser opens. To see a match, then use ID 30000001 and date of birth 15/03/1992.</p>' : ''}</div>`;
+     if (J.step === 'staff') return `<div class="card note">You are signed in as party staff (${esc(D.role())}). Staff accounts do not join as members. <a href="#/admin">Go to admin</a>.</div>`;
+     if (J.step === 'id') return `${stepper(2)}<div class="card"><h2 style="margin-top:0">Confirm your identity</h2><p class="mut">If the party already has you on its register, we will link your account. Otherwise we will take you through a short form.</p>
+-      <label class="f">National ID number</label><input id="j_id" inputmode="numeric" autocomplete="off" maxlength="9" placeholder="e.g. 30000001" value="${esc(J.idNo)}">
+-      <label class="f">Date of birth</label><input id="j_dob" inputmode="numeric" placeholder="dd/mm/yyyy" maxlength="10" data-input="maskDob" value="${esc(J.dob)}">
++      <label class="f">National ID number</label><input id="j_id" inputmode="numeric" autocomplete="off" maxlength="10" placeholder="e.g. 30000001" value="${esc(J.idNo)}">
++      <label class="f">Date of birth</label><input id="j_dob" inputmode="numeric" placeholder="ddmmyyyy or yyyy" maxlength="10" data-input="maskDob" value="${esc(J.dob)}">
++      <label class="f">Last 4 digits of your mobile ${D.state.flags && D.state.flags.requirePhoneLast4 ? '' : '(needed if the party only has your birth year)'}</label><input id="j_l4" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="e.g. 5678" value="${esc(J.last4 || '')}">
+       ${J.msg ? `<div class="note r mt">${esc(J.msg)}</div>` : ''}<button class="btn pri big mt" style="width:100%" data-act="doReconcile" ${J.busy ? 'disabled' : ''}>${J.busy ? 'Checking…' : 'Continue'}</button>
+       <p class="mut sm mt">Your ID and date of birth are stored encrypted and are only used to keep one record per person.</p></div>`;
+     if (J.step === 'form') return `${stepper(2)}<div class="card"><h2 style="margin-top:0">Tell us about you</h2><div class="note g">We could not find you on the party register, so let us register you now.</div>${formFields(J.rec, J.errs)}
+@@ -75,14 +76,15 @@
+   function formFields(r, e) {
+     const w = r.wardCode ? D.geo.ward(r.wardCode) : null, fe = k => e[k] ? `<div class="rowmsg">${esc(e[k])}</div>` : '';
+     return `<div class="g2" style="margin-top:0"><div><label class="f">Surname</label><input id="f_surname" value="${esc(r.surname || '')}" autocomplete="family-name">${fe('surname')}</div><div><label class="f">Other names</label><input id="f_other" value="${esc(r.otherNames || '')}" autocomplete="given-name">${fe('otherNames')}</div></div>
+-    <div class="g2"><div><label class="f">ID number</label><input id="f_id" inputmode="numeric" maxlength="9" value="${esc(r.idNo || '')}">${fe('idNo')}</div><div><label class="f">Date of birth</label><input id="f_dob" inputmode="numeric" placeholder="dd/mm/yyyy" maxlength="10" data-input="maskDob" value="${esc(r.dob || '')}">${fe('dob')}</div></div>
++    <div class="g2"><div><label class="f">ID number</label><input id="f_id" inputmode="numeric" maxlength="10" value="${esc(r.idNo || '')}">${fe('idNo')}</div><div><label class="f">Date of birth</label><input id="f_dob" inputmode="numeric" placeholder="ddmmyyyy or yyyy" maxlength="10" data-input="maskDob" value="${esc(r.dob || '')}">${fe('dob')}</div></div>
+     <div class="g2"><div><label class="f">Sex</label><select id="f_sex"><option value="">Select</option><option value="F" ${r.sex === 'F' ? 'selected' : ''}>Female</option><option value="M" ${r.sex === 'M' ? 'selected' : ''}>Male</option></select>${fe('sex')}</div><div><label class="f">Mobile number</label><input id="f_phone" inputmode="tel" placeholder="07XX XXX XXX" value="${esc(r.phone || '')}">${fe('phone')}</div></div>
+     <div class="g2"><div><label class="f">Ward</label><select id="f_ward" data-change="fwardChange"><option value="">Select ward</option>${D.geo.wards().map(x => `<option value="${x.code}" ${r.wardCode === x.code ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>${fe('ward')}</div><div><label class="f">Village / estate (optional)</label><select id="f_village">${villOpts(w, r.village)}</select></div></div>
+     <label class="row mt" style="gap:8px"><input type="checkbox" id="f_pwd" style="width:auto" ${r.pwd ? 'checked' : ''}><span class="mut">I am a person living with a disability (optional)</span></label>`;
+   }
+   const villOpts = (w, cur) => `<option value="">${w ? 'Select (optional)' : 'Pick a ward first'}</option>${(w ? w.villages : []).map(v => `<option ${cur === v ? 'selected' : ''}>${esc(v)}</option>`).join('')}`;
+   D.act('fwardChange', el => { const w = D.geo.ward(el.value); D.$('#f_village').innerHTML = villOpts(w, ''); });
+-  D.act('maskDob', el => { const d = el.value.replace(/\D/g, '').slice(0, 8); el.value = d.length > 4 ? `${d.slice(0, 2)}/${d.slice(2, 4)}/${d.slice(4)}` : d.length > 2 ? `${d.slice(0, 2)}/${d.slice(2)}` : d; });
++  // Slashes are added only once all 8 digits are in, so a birth year alone (1990) can be typed.
++  D.act('maskDob', el => { const v = el.value.replace(/[^\d\/.\-]/g, '').slice(0, 10); el.value = /^\d{8}$/.test(v) ? `${v.slice(0, 2)}/${v.slice(2, 4)}/${v.slice(4)}` : v; });
+   function doneHTML() {
+     const me = J.profile; if (!me) return '';
+     const r = P.rankFor(me.pts), link = shareLink(me.rc);
+@@ -94,15 +96,15 @@
+   }
+   D.act('gsign', async () => { try { await D.backend.signInGoogle(); await initJoin(); D.render(); } catch (e) { D.toast('Sign-in failed. Ref ' + D.errRef(e), true); } });
+   D.act('doReconcile', async () => {
+-    J.idNo = val('j_id').trim(); J.dob = val('j_dob').trim(); J.msg = '';
++    J.idNo = val('j_id').trim(); J.dob = val('j_dob').trim(); J.last4 = val('j_l4').replace(/\D/g, '').slice(0, 4); J.msg = '';
+     const id = V.normId(J.idNo).value, d = V.parseDob(J.dob);
+     D.log('join', 'reconcile: submit', { idDigits: id.length, dobParsed: !!d });
+     if (!/^\d{7,10}$/.test(id)) { D.warn('join', 'reconcile: blocked locally, ID must be 7-10 digits'); J.msg = 'ID number must be 7 to 10 digits.'; return D.render(); }
+-    if (!d) { D.warn('join', 'reconcile: blocked locally, DOB did not parse'); J.msg = 'Please enter your date of birth as dd/mm/yyyy.'; return D.render(); }
++    if (!d) { D.warn('join', 'reconcile: blocked locally, DOB did not parse'); J.msg = 'Please enter your date of birth as ddmmyyyy, or just the year.'; return D.render(); }
+     J.busy = true; D.render();
+     const t0 = performance.now();
+     try {
+-      const r = await D.backend.reconcile({ idNo: id, dob: d });
++      const r = await D.backend.reconcile({ idNo: id, dob: d, last4: J.last4 });
+       D.log('join', `reconcile: server status=${r.status} in ${Math.round(performance.now() - t0)}ms`);
+       if (r.status === 'merged') { J.profile = r.profile; J.merged = true; J.step = 'done'; }
+       else if (r.status === 'help') { J.msg = 'This ID needs help from a party officer. Please visit your ward office.'; }
+diff --git a/web/public/js/ui-shell.js b/web/public/js/ui-shell.js
+index 1fad14f..ead467d 100644
+--- a/web/public/js/ui-shell.js
++++ b/web/public/js/ui-shell.js
+@@ -66,23 +66,42 @@
+   D.shellStatus = async () => {
+     const el = $('#sync'); if (!el) return;
+     let c = { pending: 0, syncing: 0, rejected: 0 }; try { c = await D.outbox.counts(); } catch (e) { /* ignore */ }
+-    const off = !D.net.online(), pend = c.pending + c.syncing;
++    const off = !D.net.online(), pend = c.pending + c.syncing, bad = c.rejected + (c.duplicate || 0);
+     el.className = 'sync' + (off ? ' off' : pend ? ' pend' : '');
+-    el.innerHTML = `<i></i>${off ? 'Offline' : pend ? 'Syncing' : 'Online'}${pend ? ` · ${pend} waiting` : ''}${c.rejected ? ` · ${c.rejected} need attention` : ''}`;
++    el.innerHTML = `<i></i>${off ? 'Offline' : pend ? 'Syncing' : 'Online'}${pend ? ` · ${pend} waiting` : ''}${bad ? ` · ${bad} need attention` : ''}`;
+   };
+   D.bus.on('outbox', () => D.shellStatus()); D.bus.on('net', () => D.shellStatus());
+   D.bus.on('session', () => { kind = null; D.render(); });
+ 
+-  D.act('syncPanel', async () => {
++  const PILL = { pending: ['warn', 'waiting to send'], syncing: ['info', 'sending…'], synced: ['ok', 'saved ✓'], duplicate: ['bad', 'already on file'], rejected: ['bad', 'fix needed'] };
++  /** What went wrong with one queued record, and what to do about it. */
++  D.syncProblem = i => {
++    const V = window.DCPShared.validate, r = i.result || {};
++    if (i.status === 'duplicate') {
++      const x = r.existing || {}, w = x.wardCode && D.geo.ward(x.wardCode);
++      return { what: `This ID is already registered${x.name ? ' to ' + x.name : ''}${w ? ' in ' + w.name : ''}${x.regDate ? ' on ' + x.regDate : ''}. Nothing was changed.`, todo: V.duplicateAdvice(x) };
++    }
++    if (i.status === 'rejected') return { what: (r.errors || []).map(e => e.m).join('; ') || 'The server did not accept this record.', todo: V.advise(r.errors) || 'Fix the record and save it again.' };
++    if (i.err === 'auth') return { what: 'Your sign-in expired.', todo: 'Sign in again. The record is kept and will send.' };
++    if (i.err === 'paused') return { what: 'HQ has paused data entry.', todo: 'Keep the app data; it sends when entry reopens.' };
++    if (i.err === 'net') return { what: 'Network problem, retrying.', todo: '' };
++    return null;
++  };
++  D.syncRow = (i, canFix) => {
++    const p = D.syncProblem(i), failed = i.status === 'duplicate' || i.status === 'rejected', [cls, label] = PILL[i.status] || PILL.pending;
++    return `<div class="rank" style="grid-template-columns:1fr"><span>${esc(i.label || 'Record')} <span class="mut sm">${esc(i.idMask)}${i.ref ? ' · ' + esc(i.ref) : ''}</span>${p ? `<div class="${failed ? 'rowmsg' : 'mut sm'}">${esc(p.what)}</div>${p.todo ? `<div class="mut sm">➜ ${esc(p.todo)}</div>` : ''}` : ''}</span><span class="row" style="gap:6px"><span class="pill ${cls}">${label}</span>${failed && canFix && i.payload && i.payload.idNo ? `<button class="btn xs" data-act="fixItem" data-cid="${esc(i.cid)}">Fix</button>` : ''}${failed ? `<button class="btn xs" data-act="dropItem" data-cid="${esc(i.cid)}">Dismiss</button>` : ''}</span></div>`;
++  };
++  const syncModal = async () => {
+     const l = (await D.outbox.list()).sort((a, b) => b.ts - a.ts).slice(0, 40), c = await D.outbox.counts();
+-    const pill = i => ({ pending: '<span class="pill warn">waiting</span>', syncing: '<span class="pill info">sending</span>', synced: '<span class="pill ok">saved</span>', duplicate: '<span class="pill info">already on file</span>', rejected: '<span class="pill bad">fix needed</span>' }[i.status]);
+-    D.modal(`<h3>Sync status</h3><p class="mut">${D.net.online() ? 'You are online.' : 'You are offline. Entries are safe on this device and will send automatically when the connection returns.'}</p>
+-      <div class="row mt"><span class="pill ok">${c.synced} saved</span><span class="pill warn">${c.pending + c.syncing} waiting</span><span class="pill info">${c.duplicate} already on file</span><span class="pill bad">${c.rejected} fix needed</span></div>
+-      <div class="mt" style="max-height:40vh;overflow:auto">${l.map(i => `<div class="rank" style="grid-template-columns:1fr auto"><span>${esc(i.label || 'Record')} <span class="mut">${esc(i.idMask)}</span>${i.result && i.result.errors ? `<div class="rowmsg">${esc(i.result.errors.map(e => e.m).join('; '))}</div>` : ''}${i.err === 'net' ? '<div class="mut sm">Network problem: retrying</div>' : ''}</span>${pill(i)}</div>`).join('') || '<p class="mut">Nothing queued.</p>'}</div>
+-      <div class="row mt"><button class="btn pri" data-act="syncNow">Sync now</button><button class="btn" data-act="clearDone">Clear finished</button></div>`);
+-  });
++    D.modal(`<h3 id="sync_h">Sync status</h3><p class="mut">${D.net.online() ? 'You are online.' : 'You are offline. Entries are safe on this device and will send automatically when the connection returns.'}</p>
++      <div class="row mt"><span class="pill ok">${c.synced} saved</span><span class="pill warn">${c.pending + c.syncing} waiting</span><span class="pill bad">${c.duplicate} already on file</span><span class="pill bad">${c.rejected} fix needed</span></div>
++      <div class="mt" style="max-height:40vh;overflow:auto">${l.map(i => D.syncRow(i, false)).join('') || '<p class="mut">Nothing queued. Saved records leave this list automatically.</p>'}</div>
++      <div class="row mt"><button class="btn pri" data-act="syncNow">Sync now</button><button class="btn" data-act="clearDone">Dismiss all problems</button></div>`);
++  };
++  D.act('syncPanel', syncModal);
++  D.act('dropItem', async el => { await D.outbox.remove(el.dataset.cid); if (D.$('#dlg') && D.$('#dlg').open && D.$('#sync_h')) await syncModal(); });
+   D.act('syncNow', () => { D.outbox.kick(); D.toast('Syncing…'); });
+-  D.act('clearDone', async () => { await D.outbox.clearDone(); D.closeModal(); D.toast('Cleared'); });
++  D.act('clearDone', async () => { if (!confirm('Dismiss all duplicate and rejected entries? They have NOT been saved.')) return; await D.outbox.clearDone(); D.closeModal(); D.toast('Cleared'); });
+   D.act('signOut', async () => { await D.backend.signOut(); D.go('/'); });
+   D.act('roleSwitch', () => {
+     D.modal(`<h3>Demo: switch role</h3><p class="mut">In the real system nobody can pick a role: admins are added by invitation and their role is read from a signed token. This switcher exists only so you can see each view.</p>
+diff --git a/web/public/js/ui-tools.js b/web/public/js/ui-tools.js
+index bb2d5cb..e89ffc4 100644
+--- a/web/public/js/ui-tools.js
++++ b/web/public/js/ui-tools.js
+@@ -31,7 +31,7 @@
+       ${o.warn.length ? `<div class="card mt"><h3>Auto-corrected (please glance)</h3>${o.warn.slice(0, 6).map(x => `<div class="rank" style="grid-template-columns:1fr"><span>Row ${x.n + 2}: ${esc(x.rec.surname || '')} <span class="mut sm">${esc(x.warnings.filter(w => w.c !== 'phone_missing').map(w => w.m).join(' · '))}</span></span></div>`).join('')}</div>` : ''}
+       ${o.bad.length ? `<div class="card mt"><div class="row between"><h3>Rows with problems</h3><button class="btn xs" data-act="badCsv">⬇ Download problem rows</button></div><div style="max-height:260px;overflow:auto">${o.bad.slice(0, 60).map(x => `<div class="rank" style="grid-template-columns:1fr"><span>Row ${x.n + 2}: <b>${esc((x.rec.surname || '') + ' ' + (x.rec.otherNames || ''))}</b> <span class="rowmsg">${esc(x.errors.map(e => e.m).join(' · '))}</span></span></div>`).join('')}</div><p class="mut sm">Fix these in your file and import them again. Good rows are not blocked.</p></div>` : ''}
+       <div class="row mt"><button class="btn" data-act="impBack">← Back</button><button class="btn pri big" data-act="impCommit" ${o.ok.length + o.warn.length ? '' : 'disabled'}>Import ${fmt(o.ok.length + o.warn.length)} members</button></div>`; }
+-    return `${steps()}<div class="card glow c"><div style="font-size:44px">✅</div><h2 style="margin:4px 0">${fmt(I.done)} records queued</h2><p class="mut">They are saved on this device and uploading in the background. Watch the sync chip at the top. Anyone already on the register is skipped automatically.</p><div class="row" style="justify-content:center"><a class="btn pri" href="#/admin">Dashboard</a><button class="btn" data-act="impAgain">Import another file</button></div></div><div class="card mt" id="obxi"></div>`;
++    return `${steps()}<div class="card glow c"><div style="font-size:44px">✅</div><h2 style="margin:4px 0">${fmt(I.done)} records queued</h2><p class="mut">They are saved on this device and uploading in the background. Watch the sync chip at the top. Anyone already on the register is not added again: they are listed under the sync chip with what to do.</p><div class="row" style="justify-content:center"><a class="btn pri" href="#/admin">Dashboard</a><button class="btn" data-act="impAgain">Import another file</button></div></div><div class="card mt" id="obxi"></div>`;
+   }
+   const paint = () => { const v = $('#iv'); if (v) { v.innerHTML = impHTML(); wireDrop(); if (I.step === 4) obxi(); } };
+   async function obxi() { const el = $('#obxi'); if (!el) return; const c = await D.outbox.counts(); el.innerHTML = `<div class="row"><span class="pill ok">${c.synced} saved</span><span class="pill warn">${c.pending + c.syncing} waiting</span><span class="pill info">${c.duplicate} already on file</span><span class="pill bad">${c.rejected} fix</span></div>`; }

@@ -1,1 +1,1 @@
-{"name":"Skiza Naivasha","short_name":"Skiza","start_url":"./","display":"standalone","background_color":"#070b09","theme_color":"#070b09","icons":[{"src":"assets/brand/dcp-logo.png","sizes":"360x360","type":"image/png"}]}
+{"name":"Skiza Naivasha","short_name":"Skiza","id":"./","start_url":"./","scope":"./","display":"standalone","background_color":"#070b09","theme_color":"#070b09","icons":[{"src":"assets/brand/dcp-logo.png","sizes":"360x360","type":"image/png","purpose":"any"}]}

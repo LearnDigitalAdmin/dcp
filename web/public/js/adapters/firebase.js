@@ -26,7 +26,8 @@
     if (method === 'POST') D.log('api', `-> ${tag}`, { fields: Object.keys(body || {}), turnstile: body && 'turnstile' in body ? (body.turnstile ? `token(len ${body.turnstile.length})` : 'EMPTY') : 'n/a' });
     for (let i = 0; ; i++) {
       try {
-        const r = await fetch(C.apiBase + path, { method, headers, body: method === 'POST' ? JSON.stringify(body || {}) : undefined });
+        const ac = new AbortController(), to = setTimeout(() => ac.abort(), o.timeout || 20000); let r;
+        try { r = await fetch(C.apiBase + path, { method, headers, body: method === 'POST' ? JSON.stringify(body || {}) : undefined, signal: ac.signal }); } finally { clearTimeout(to); }
         const j = await r.json().catch(x => { D.warn('api', `${tag} reply (HTTP ${r.status}) was not JSON; Cloudflare or Hosting may have answered instead of the function`, x); return {}; });
         const ms = Math.round(performance.now() - t0), xref = r.headers.get('x-ref') || (j.error && j.error.ref) || '-';
         if (!r.ok) { D.warn('api', `<- ${tag} HTTP ${r.status} in ${ms}ms ref=${xref}`, { code: j.error && j.error.code, message: j.error && j.error.message }); throw mkErr((j.error && j.error.message) || 'Request failed', { status: r.status, code: j.error && j.error.code, ref: j.error && j.error.ref }); }
@@ -73,10 +74,12 @@
   }
   async function refreshSession(forceToken) {
     const f = await sdk(), u = f.auth.currentUser;
-    if (!u) { D.log('session', 'no Firebase user'); D.state.session = null; D.bus.emit('session'); return null; }
-    let t = await u.getIdTokenResult(!!forceToken);
+    if (!u) { D.log('session', 'no Firebase user'); D.store.del('sess'); D.state.session = null; D.bus.emit('session'); return null; }
+    let t; try { t = await u.getIdTokenResult(!!forceToken); }
+    catch (e) { const c = D.store.get('sess', null); if (c && c.uid === u.uid && Date.now() - c.ts < 30 * 864e5) { D.state.session = { role: c.role, uid: c.uid, email: c.email, name: c.name }; D.bus.emit('session'); return D.state.session; } throw e; } // offline + token expired: UI keeps the last verified role; the server still enforces every write
     if (!t.claims.role) { try { const c = await api('/auth/claim', {}); if (c.refresh) t = await u.getIdTokenResult(true); } catch (e) { D.log('session', `/auth/claim gave no role (${e.code || e.message}); treating as plain member`); } }
     D.state.session = { role: t.claims.role || 'member', uid: u.uid, email: u.email, name: u.displayName || u.email };
+    D.store.set('sess', Object.assign({ ts: Date.now() }, D.state.session));
     D.log('session', `signed in as role=${D.state.session.role}`);
     D.bus.emit('session'); return D.state.session;
   }
@@ -110,9 +113,10 @@
   const B = {
     mode: 'live',
     async init() {
-      D.initGeo(); const f = await sdk();
-      f.au.onAuthStateChanged(f.auth, () => refreshSession());
-      try { const j = await api('/public/flags', null, { method: 'GET', auth: false }); D.state.flags = j.flags; } catch (e) { D.warn('init', 'could not load flags; using defaults', e); }
+      D.initGeo();
+      try { const f = await sdk(); f.au.onAuthStateChanged(f.auth, () => refreshSession().catch(() => { })); }
+      catch (e) { const c = D.store.get('sess', null); if (c && Date.now() - c.ts < 30 * 864e5) D.state.session = { role: c.role, uid: c.uid, email: c.email, name: c.name }; } // SDK not reachable and not cached yet
+      api('/public/flags', null, { method: 'GET', auth: false, retries: 0, timeout: 8000 }).then(j => { D.state.flags = j.flags; D.refresh && D.refresh(); }).catch(() => { });
     },
     session: () => D.state.session,
     async signInGoogle() {
@@ -124,7 +128,7 @@
       });
     },
     async demoRole() { /* not available live */ },
-    async signOut() { const f = await sdk(); await f.au.signOut(f.auth); },
+    async signOut() { D.store.del('sess'); const f = await sdk(); await f.au.signOut(f.auth); },
     async flags() { return (await api('/public/flags', null, { method: 'GET', auth: false })).flags; },
     async stats(f) { return shape(await api('/public/stats', null, { method: 'GET', auth: false }), f || {}); },
     async leaders(f) {

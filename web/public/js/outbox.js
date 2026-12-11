@@ -4,7 +4,7 @@
  * After acknowledgement the personal data is wiped from the device; only a masked summary remains for the screen. */
 (function () {
   const D = window.DCP;
-  const DBN = 'dcp-outbox', ST = 'items', BATCH = 25;
+  const DBN = 'dcp-outbox', ST = 'items', BATCH = 15;  // smaller batches survive weak links
   let dbp = null, mem = new Map(), busy = false, timer = null;
 
   function open() {
@@ -48,6 +48,7 @@
     },
     async clearDone() { const l = await all(); const keep = l.filter(i => ['pending', 'syncing'].includes(i.status)); const db = await open(); if (!db) { mem = new Map(keep.map(i => [i.cid, i])); } else await tx('readwrite', s => { l.filter(i => !keep.includes(i)).forEach(i => s.delete(i.cid)); }); D.bus.emit('outbox'); },
     async retryFailed() { const l = (await all()).filter(i => i.status === 'rejected' && i.err === 'net'); l.forEach(i => { i.status = 'pending'; i.nextAt = 0; }); await put(l); Outbox.kick(); },
+    async wake() { const l = (await all()).filter(i => i.status === 'pending' && i.nextAt > 0 && i.err !== 'paused'); if (l.length) { l.forEach(i => { i.nextAt = 0; }); await put(l); } Outbox.kick(); },
     kick() { clearTimeout(timer); timer = setTimeout(Outbox.sync, 30); },
     async sync() {
       if (busy) return;
@@ -82,9 +83,9 @@
     },
     schedule() { clearTimeout(timer); timer = setTimeout(Outbox.sync, 4000); }
   };
-  window.addEventListener('online', () => { D.bus.emit('net'); Outbox.kick(); });
+  window.addEventListener('online', () => { D.bus.emit('net'); Outbox.wake(); });
   window.addEventListener('offline', () => D.bus.emit('net'));
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) Outbox.kick(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) Outbox.wake(); });
   D.outbox = Outbox;
   Outbox.schedule();
 })();

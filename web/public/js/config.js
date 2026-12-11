@@ -1,3 +1,6 @@
+/* DCP-QUIET-LOGS:BEGIN (managed by scripts/toggle-logs.js, do not edit) */
+(function () { var n = function () {}; ['log', 'info', 'debug', 'trace', 'warn', 'error'].forEach(function (k) { try { console[k] = n; } catch (e) {} }); })();
+/* DCP-QUIET-LOGS:END */
 /* Deployment configuration. Switching Naivasha -> Nakuru County -> national is a change to `scope`
  * (plus loading the extra geo data), not a code change. */
 window.DCP = window.DCP || {};
