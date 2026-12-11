@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Live results</title>
+<style>
+html,body{margin:0;padding:0;height:100%;background:#070b09;overflow:hidden;font-family:Arial,Helvetica,sans-serif;color:#eef5ef}
+body.idle{cursor:none}
+#stage{position:absolute;left:0;top:0;width:1920px;height:1080px;-webkit-transform-origin:0 0;transform-origin:0 0;background:#070b09}
+.abs{position:absolute}
+.hd{left:0;top:0;width:1920px;height:84px;background:#0e1512;border-bottom:3px solid #1f8a4c}
+.hd b{position:absolute;left:40px;top:20px;font-size:38px;white-space:nowrap}
+.badge{position:absolute;top:24px;padding:6px 16px;border-radius:8px;font-size:24px;font-weight:bold;white-space:nowrap}
+.live{position:absolute;right:230px;top:22px;font-size:34px;font-weight:bold;color:#ff4d4d}
+.clk{position:absolute;right:40px;top:22px;font-size:36px;color:#9db5a3}
+.demo{left:0;top:84px;width:1920px;height:44px;background:#e0a800;color:#201700;text-align:center;font-size:28px;line-height:44px;font-weight:bold;letter-spacing:2px}
+.ttl{left:40px;font-size:60px;font-weight:bold;white-space:nowrap}
+.sub{left:40px;font-size:30px;color:#9db5a3;white-space:nowrap}
+.panel{background:#0e1512;border:2px solid #1c2b22;border-radius:16px}
+.row{position:absolute;left:24px;width:1052px;height:96px}
+.nm{position:absolute;left:0;top:0;font-size:38px;font-weight:bold;white-space:nowrap;width:760px;overflow:hidden}
+.nm small{font-size:24px;color:#9db5a3;font-weight:normal}
+.vt{position:absolute;right:0;top:0;font-size:38px;font-weight:bold;white-space:nowrap}
+.bar{position:absolute;left:0;top:54px;height:30px;width:1052px;background:#16221b;border-radius:15px}
+.fill{height:30px;border-radius:15px;background:#3b82f6}
+.own .fill{background:#e0a800}
+.wr{position:absolute;left:20px;width:640px;height:44px;font-size:28px;white-space:nowrap;overflow:hidden}
+.wr i{font-style:normal;color:#9db5a3;font-size:24px}
+.h3{position:absolute;left:20px;top:12px;font-size:30px;font-weight:bold;color:#9db5a3}
+.tk{left:0;top:1030px;width:1920px;height:50px;background:#0e1512;border-top:2px solid #1c2b22;font-size:24px;line-height:50px;color:#9db5a3;white-space:nowrap;overflow:hidden}
+.msg{left:0;top:420px;width:1920px;text-align:center;font-size:56px;line-height:80px;color:#cfe3d4}
+.ok{color:#4ade80}.bad{color:#ff6b6b}
+.dots{left:0;top:1000px;width:1920px;text-align:center;font-size:28px;color:#3a4a40}
+.wm{left:0;top:470px;width:1920px;text-align:center;font-size:180px;font-weight:bold;color:rgba(224,168,0,.07);-webkit-transform:rotate(-12deg);transform:rotate(-12deg);letter-spacing:20px}
+</style>
+</head>
+<body>
+<div id="stage"><div id="v"></div></div>
+<script src="js/screen.js"></script>
+</body>
+</html>

@@ -19,6 +19,8 @@ const vox = require('./handlers/voices');
 const polls = require('./handlers/polls');
 const res = require('./handlers/results');
 const resA = require('./handlers/resultsAdmin');
+const demoH = require('./handlers/demo');
+const scr = require('./handlers/screen');
 
 // auth: 'none' | 'user' (any signed-in) ; roles are enforced inside handlers; strict = check token revocation
 const ROUTES = {
@@ -91,6 +93,10 @@ const ROUTES = {
   'POST /root/results/agent': { h: resA.agent, auth: 'user', strict: true },
   'POST /root/results/verify': { h: resA.verify, auth: 'user', strict: true },
   'POST /root/results/partner': { h: resA.partner, auth: 'user', strict: true },
+  // ---- Demo / dry-run (root only) and one-session TV links. The TV poll has no account: the link is the credential.
+  'POST /root/demo': { h: demoH.demo, auth: 'user', strict: true },
+  'POST /root/screen': { h: scr.admin, auth: 'user', strict: true },
+  'POST /screen/poll': { h: scr.poll, auth: 'none' },
   'GET /public/results/index': { h: res.pubIndex, auth: 'none', open: true },
   'GET /public/results/meta': { h: res.pubMeta, auth: 'none', open: true },
   'GET /public/results/head': { h: res.pubHead, auth: 'none', open: true },
@@ -134,7 +140,7 @@ async function handle(req, res) {
     const body = req.method === 'POST' ? (req.body && typeof req.body === 'object' ? req.body : {}) : {};
     const out = await r.h(ctx, body);
     // log state-changing calls (not the polled public reads or the client error beacon)
-    if (req.method !== 'GET' && !key.startsWith('POST /public/') && key !== 'POST /log/error') logLine('INFO', `${key} 200 ${Date.now() - t0}ms ref=${ref}`, { ref, route: key, status: 200, ms: Date.now() - t0, uid: ctx.user ? ctx.user.uid : null, result: out && out.status });
+    if (req.method !== 'GET' && !key.startsWith('POST /public/') && !key.startsWith('POST /screen/') && key !== 'POST /log/error') logLine('INFO', `${key} 200 ${Date.now() - t0}ms ref=${ref}`, { ref, route: key, status: 200, ms: Date.now() - t0, uid: ctx.user ? ctx.user.uid : null, result: out && out.status });
     if (out && out.raw) { // binary (aspirant photo)
       res.set({ 'Content-Type': out.raw.type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-store', 'Content-Security-Policy': "default-src 'none'" });
       return res.status(200).send(out.raw.buf);

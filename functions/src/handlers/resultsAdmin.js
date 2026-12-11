@@ -35,6 +35,33 @@ function cleanRaces(type, party, input) {
   }
   return out;
 }
+/** Open a draft election: lock the roster, start the hash chain, publish meta + totals to RTDB. Shared with the demo engine. */
+async function openCore(e, el) {
+  const ref = fs().collection('elections').doc(e), chainRef = fs().collection('chain').doc(e);
+    const N = { w: {}, c: {}, k: {}, n: {} }, add = (o, k, reg, ns) => { const x = o[k] || (o[k] = { n: 0, reg: 0 }); x.n += ns; x.reg += reg; };
+    for (const c of el.consts) {
+      const rows = await S.getRoster(e, c); if (!rows || !Object.keys(rows).length) throw E.badRequest(`Load the polling station roster for constituency ${c} first`);
+      for (const row of Object.values(rows)) { const ns = row.ns || 1; add(N.w, row.w, row.reg, ns); add(N.c, c, row.reg, ns); add(N.k, C.CONST[c], row.reg, ns); add(N.n, 'KE', row.reg, ns); }
+    }
+    for (const [r, rc] of Object.entries(el.races)) { const has = rc.lv === 'w' ? N.w[rc.cd] : rc.lv === 'c' ? N.c[rc.cd] : rc.lv === 'k' ? N.k[rc.cd] : N.n.KE; if (!has || !has.n) throw E.badRequest(`Race ${r} has no stations on the roster`); }
+    await fs().runTransaction(async tx => { if ((await tx.get(chainRef)).exists) throw E.conflict('Chain already exists'); tx.create(chainRef, { seq: 0, hash: C.genesis(e), st: 'open' }); tx.update(ref, { state: 'open', openedAt: admin.firestore.FieldValue.serverTimestamp() }); });
+    const meta = { ty: el.type, name: el.name, party: el.party, st: 'open', rq: el.requirePhoto ? 1 : 0, races: Object.fromEntries(Object.entries(el.races).map(([r, x]) => [r, { pos: x.pos, lv: x.lv, cd: x.cd, c: x.cands }])) };
+    await rt().ref().update({ [`res/${e}/meta`]: meta, [`res/${e}/N`]: N, [`public/res/el/${e}`]: { n: el.name, ty: el.type, st: 'open' } });
+  S.bust('el:' + e); S.bust('meta:' + e);
+}
+/** close (open -> closed) or seal (closed -> sealed): one chained control entry. Shared with the demo engine. */
+async function advance(e, act, uid, why) {
+  const ref = fs().collection('elections').doc(e), chainRef = fs().collection('chain').doc(e), key = KEY();
+    const want = act === 'close' ? 'closed' : 'sealed', from = act === 'close' ? 'open' : 'closed';
+    const en = await fs().runTransaction(async tx => {
+      const hd = await tx.get(chainRef); if (!hd.exists || hd.data().st !== from) throw E.conflict(`Election must be ${from} to ${act}`);
+      const en = S.append(tx, key, e, hd, { k: 'x', ev: act, e, why: clean(why, 200), by: C.pseud(key, uid) });
+      tx.update(chainRef, { st: want }); tx.update(ref, { state: want }); return en;
+    });
+    await rt().ref().update({ [`res/${e}/meta/st`]: want, [`public/res/el/${e}/st`]: want, ...(act === 'seal' ? { [`res/${e}/sealed`]: { seq: en.seq, h: en.hash, t: en.c.t } } : {}) });
+    await S.pushHead(e, en);
+  S.bust('el:' + e); S.bust('meta:' + e);
+}
 const pad = (e, c) => `${e}_${c}`;
 async function election(ctx, body) {
   const { user } = ctx; requireRole(user, ['root', 'special']);
@@ -54,27 +81,12 @@ async function election(ctx, body) {
     else { const cur = await S.getElection(e, { fresh: true }); if (cur.state !== 'draft') throw E.conflict('Only a draft election can be edited'); if (cur.type !== type) throw E.conflict('Type cannot change'); await ref.update(doc); }
     S.bust('el:' + e); await audit(ctx, 'results.election.' + act, e, { type }); return { ok: true };
   }
-  const el = await S.getElection(e, { fresh: true }), chainRef = fs().collection('chain').doc(e), key = KEY();
+  const el = await S.getElection(e, { fresh: true });
   if (act === 'open') {
     if (el.state !== 'draft') throw E.conflict('Already opened');
-    const N = { w: {}, c: {}, k: {}, n: {} }, add = (o, k, reg, ns) => { const x = o[k] || (o[k] = { n: 0, reg: 0 }); x.n += ns; x.reg += reg; };
-    for (const c of el.consts) {
-      const rows = await S.getRoster(e, c); if (!rows || !Object.keys(rows).length) throw E.badRequest(`Load the polling station roster for constituency ${c} first`);
-      for (const row of Object.values(rows)) { const ns = row.ns || 1; add(N.w, row.w, row.reg, ns); add(N.c, c, row.reg, ns); add(N.k, C.CONST[c], row.reg, ns); add(N.n, 'KE', row.reg, ns); }
-    }
-    for (const [r, rc] of Object.entries(el.races)) { const has = rc.lv === 'w' ? N.w[rc.cd] : rc.lv === 'c' ? N.c[rc.cd] : rc.lv === 'k' ? N.k[rc.cd] : N.n.KE; if (!has || !has.n) throw E.badRequest(`Race ${r} has no stations on the roster`); }
-    await fs().runTransaction(async tx => { if ((await tx.get(chainRef)).exists) throw E.conflict('Chain already exists'); tx.create(chainRef, { seq: 0, hash: C.genesis(e), st: 'open' }); tx.update(ref, { state: 'open', openedAt: admin.firestore.FieldValue.serverTimestamp() }); });
-    const meta = { ty: el.type, name: el.name, party: el.party, st: 'open', rq: el.requirePhoto ? 1 : 0, races: Object.fromEntries(Object.entries(el.races).map(([r, x]) => [r, { pos: x.pos, lv: x.lv, cd: x.cd, c: x.cands }])) };
-    await rt().ref().update({ [`res/${e}/meta`]: meta, [`res/${e}/N`]: N, [`public/res/el/${e}`]: { n: el.name, ty: el.type, st: 'open' } });
+    await openCore(e, el);
   } else if (act === 'close' || act === 'seal') {
-    const want = act === 'close' ? 'closed' : 'sealed', from = act === 'close' ? 'open' : 'closed';
-    const en = await fs().runTransaction(async tx => {
-      const hd = await tx.get(chainRef); if (!hd.exists || hd.data().st !== from) throw E.conflict(`Election must be ${from} to ${act}`);
-      const en = S.append(tx, key, e, hd, { k: 'x', ev: act, e, why: clean(body.why, 200), by: C.pseud(key, user.uid) });
-      tx.update(chainRef, { st: want }); tx.update(ref, { state: want }); return en;
-    });
-    await rt().ref().update({ [`res/${e}/meta/st`]: want, [`public/res/el/${e}/st`]: want, ...(act === 'seal' ? { [`res/${e}/sealed`]: { seq: en.seq, h: en.hash, t: en.c.t } } : {}) });
-    await S.pushHead(e, en);
+    await advance(e, act, user.uid, body.why);
   } else throw E.badRequest('Unknown action');
   S.bust('el:' + e); S.bust('meta:' + e); await audit(ctx, 'results.election.' + act, e, null); return { ok: true, state: act === 'open' ? 'open' : act === 'close' ? 'closed' : 'sealed' };
 }
@@ -213,4 +225,4 @@ async function partner(ctx, body) {
   throw E.badRequest('Unknown action');
 }
 
-module.exports = { limits, claimAdmin, checkCaps, election, roster, assign, ctl, agent, verify, partner, setAgentRec, ekOf, cleanAssign };
+module.exports = { openCore, advance, cleanRaces, limits, claimAdmin, checkCaps, election, roster, assign, ctl, agent, verify, partner, setAgentRec, ekOf, cleanAssign };

@@ -208,8 +208,10 @@ async function liveData(e, r) {
     return { roll: { w, c, k, n }, t, N, head, feed: Object.values(feed).sort((x, y) => y.q - x.q).slice(0, 8) };
   });
 }
-async function pubLive(ctx) {
-  await gate(ctx); const e = q1(ctx, 'e', C.ID.e), r = q1(ctx, 'r', C.ID.r), m = await metaOf(e), rc = raceOf(m, r), d = await liveData(e, r);
+async function pubLive(ctx) { await gate(ctx); return buildLive(q1(ctx, 'e', C.ID.e), q1(ctx, 'r', C.ID.r)); }
+/** The live payload for one race. Also used by the one-session TV links (handlers/screen.js). */
+async function buildLive(e, r) {
+  const m = await metaOf(e), rc = raceOf(m, r), d = await liveData(e, r);
   const inRace = (lv, cd) => C.chainOf(lv, cd)[rc.lv] === rc.cd && C.LV[lv] <= C.LV[rc.lv];
   const nodes = {}, tally = {}, N = d.N || {};
   for (const lv of C.UP) {
@@ -242,4 +244,4 @@ async function pubLedger(ctx) {
   return { e, genesis: C.genesis(e), head: { seq: h.seq, hash: h.h || null }, entries: snap.docs.map(d => { const x = d.data(); return { seq: x.seq, prev: x.prev, hash: x.hash, c: x.c }; }) };
 }
 
-module.exports = { claim, home, photo, stage, confirm, form, pubIndex, pubMeta, pubHead, pubLive, pubStations, pubLedger };
+module.exports = { buildLive, metaOf, raceOf, claim, home, photo, stage, confirm, form, pubIndex, pubMeta, pubHead, pubLive, pubStations, pubLedger };

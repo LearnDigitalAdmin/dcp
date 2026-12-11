@@ -95,13 +95,14 @@
     render() { const g = D.needAdmin('results'); if (g) return g; if (!['root', 'special'].includes(D.role())) return '<div class="note r">Not for your role</div>'; const root = D.role() === 'root';
       return `<h2 style="margin-top:16px">Results control room</h2>${D.adminNav()}
       ${sec('Election', `<div id="rel" class="mut">Loading…</div>${root ? `<div class="row mt">${inp('el_e', 'id e.g. p27ke / g27ke')}<select id="el_t"><option value="primary">Party primary</option><option value="general">General election</option></select>${inp('el_n', 'name', 16)}${inp('el_c', 'constituencies e.g. 168', 12)}</div><textarea id="el_r" rows="9" style="width:100%;font-family:monospace">${esc(TEMPLATE)}</textarea><button class="btn pri mt" data-act="rsElCreate">Create draft election</button><div class="mut mt">Races: lv w/c/k/n = ward/constituency/county/national. Primaries accept only our own aspirants. General: set <code>"p":"UDA"</code> and <code>"o":false</code> for opponents.</div>` : ''}`)}
+      ${root ? demoCardHTML() + scrCardHTML() : ''}
       ${sec('Polling station roster', `<div class="row">${inp('ro_e', 'election id')}${inp('ro_c', 'constituency', 8)}</div><textarea id="ro_t" rows="6" style="width:100%;font-family:monospace" placeholder="centre_id,centre name,ward_code,registered[,streams]\n0836-01,Naivasha Primary,0836,612,4"></textarea><button class="btn mt" data-act="rsRoster">Save roster (draft only)</button> <button class="btn mt" data-act="rsRosterGet">Load existing</button>`)}
       ${sec('Party agents (posted to polling centres) &amp; tally officers', `<div class="row">${inp('tm_em', 'email', 16)}${inp('tm_nm', 'name', 10)}<select id="tm_ro"><option value="pagent">Party agent (polling station)</option><option value="tally">Tally officer (ward/constituency)</option></select>${inp('tm_as', 'centres 168:0836-01,168:0836-02 or scopes c:168,w:0836', 22)}<button class="btn pri" data-act="rsTeamAdd">Add</button><button class="btn" data-act="rsTeamAsg">Update assignment</button></div><div id="rag" class="mt mut">Loading…</div>`)}
       ${root ? sec('Safety controls', `<div class="row">${inp('ct_e', 'election')}${inp('ct_r', 'race', 7)}${inp('ct_u', 's:ST001 or t:c:168', 10)}${inp('ct_w', 'reason (required)', 16)}</div><div class="row mt">${['exclude', 'restore', 'reopen', 'hold', 'release'].map(a => `<button class="btn" data-act="rsCtl" data-a="${a}">${a}</button>`).join('')}</div><div class="mut mt">Exclude = deduct from totals (values stay on the ledger). Reopen = after exclusion, let the agent key a new version. Nothing here can edit a number.</div><div id="rfl" class="mt"></div>`) : ''}
       ${root ? sec('Agent limits &amp; stream claims', `<div class="row">${inp('lm_st', 'centre id', 10)}${inp('lm_ma', 'max agents', 6)}<button class="btn" data-act="rsLimit">Set max agents for centre</button>${inp('lm_ms', 'streams/agent', 8)}<button class="btn" data-act="rsLimit" data-g="1">Set max streams per agent</button></div><div class="row mt">${inp('rl_e', 'election', 8)}${inp('rl_st', 'centre id', 10)}${inp('rl_sn', 'stream', 5)}<button class="btn" data-act="rsRelease">Release a claimed stream</button></div><div class="mut mt">A centre can have several agents; each covers the streams they set on D-day. Release only works while nothing is sealed for that stream.</div>`) : ''}
       ${root ? sec('Integrity &amp; switches', `<div class="row">${inp('vf_e', 'election')}<button class="btn pri" data-act="rsVerify">Verify ledger</button><button class="btn" data-act="rsVerify" data-rep="1">Verify + repair roll-ups</button></div><pre id="rvf" class="mt" style="white-space:pre-wrap"></pre><div class="row mt"><button class="btn" data-act="rsFlag" data-k="resultsPublicOn" data-v="1">Public results ON</button><button class="btn" data-act="rsFlag" data-k="resultsPublicOn" data-v="0">Public results OFF</button><button class="btn" data-act="rsKill" data-k="results" data-v="1">Pause entry</button><button class="btn" data-act="rsKill" data-k="results" data-v="0">Resume entry</button></div>`) : ''}
       ${root ? sec('Read-only partner keys (other platforms)', `<div class="row">${inp('pk_n', 'partner name')}<button class="btn" data-act="rsPk">Create key</button></div><div id="rpk" class="mt"></div>`) : ''}`; },
-    async mount() { loadTop(); }
+    async mount() { loadTop(); if (D.role() === 'root') { dmList(); scrLoad(); } }
   });
   async function loadTop() {
     try { const l = await api('/admin/results/election', { action: 'list' }); $('#rel').innerHTML = l.rows.length ? l.rows.map(x => `<div class="rank" style="grid-template-columns:1fr auto auto"><span><b>${esc(x.e)}</b> ${esc(x.name)} ${tyBadge(x.type)}</span>${chip(x.state, x.state === 'open' ? 'ok' : '')}<span>${D.role() === 'root' ? ['open', 'close', 'seal'].map(a => `<button class="btn xs" data-act="rsLife" data-e="${x.e}" data-a="${a}">${a}</button>`).join('') : ''}</span></div>`).join('') : 'No elections yet.'; } catch (e) { $('#rel').textContent = e.message; }
@@ -123,6 +124,75 @@
   D.act('rsFlag', el => run(async () => { await D.backend.setFlags({ [el.dataset.k]: el.dataset.v === '1' }); }, 'Saved'));
   D.act('rsKill', el => run(async () => { await D.backend.setFlags({ kill: { [el.dataset.k]: el.dataset.v === '1' } }); }, 'Saved'));
   D.act('rsPk', () => run(async () => { const r = await api('/root/results/partner', { action: 'create', name: val('pk_n') }); $('#rpk').innerHTML = `<div class="note"><b>Key (shown once):</b> <code>${esc(r.key)}</code><br>Header: <code>X-Partner-Key</code> · GET /api/public/results/live?e=…&amp;r=…</div>`; }));
+
+  /* ================= demo / dry-run engine + one-session TV links (root) ================= */
+  const nv = (id, lb, v, w, tip) => `<label class="mut" title="${esc(tip || '')}">${lb} <input id="${id}" value="${v}" inputmode="numeric" style="width:${w || 4}rem"></label>`;
+  const demoCardHTML = () => sec('Demo &amp; dry run: test everything with no real election', `
+    <div class="note">Runs a full fake election through the <b>real</b> pipeline (ledger, roll-ups, tallies, big screen). Two taps: pick Primary or August, watch it stream. Safe: demo data is separate, labelled DEMO, and can be wiped at any time.</div>
+    <div class="row mt"><button class="btn pri" data-act="dmStart" data-t="primary">▶ Start PRIMARY demo</button><button class="btn pri" data-act="dmStart" data-t="general">▶ Start AUGUST (general) demo</button></div>
+    <div class="row mt"><label class="mut">Speed <select id="dm_int"><option value="1">Trickle (1 every 2.5s)</option><option value="2" selected>Normal (2/s)</option><option value="3">Fast (8/s)</option><option value="4">Burst (as fast as possible)</option></select></label>
+      <label class="mut">Where <select id="dm_sc"><option value="const">One constituency: MP + ward MCAs</option><option value="county">Whole county: Governor + all MPs</option></select></label>${inp('dm_c', 'constituency code', 9).replace('placeholder', 'value="168" placeholder')}</div>
+    <div class="row mt">${nv('dm_ce', 'Centres', 40, 4, 'polling centres to simulate')}${nv('dm_st', 'Streams per centre', 1, 3, '1 = one station and one agent per centre')}${nv('dm_tu', 'Turnout %', 62, 3)}${nv('dm_cl', 'Closeness 0-100', 50, 3, '100 = neck and neck, 0 = landslide')}${nv('dm_an', 'Suspicious forms %', 3, 3, 'forms that trip the integrity flags')}${nv('dm_ta', 'Tally mistakes %', 20, 3, 'tally officers who mis-key a candidate')}${nv('dm_ch', 'Chaos %', 0, 3, 'randomly exclude then restore results')}${nv('dm_ma', 'Hold back centres', 0, 3, 'leave the last N centres for real agents to key on their phones')}<label class="mut"><input type="checkbox" id="dm_mca" checked> ward MCA races</label></div>
+    <div id="rdm" class="mt mut">Loading…</div>`);
+  const dm = { run: {} }, INT = { 1: { n: 1, ms: 2500 }, 2: { n: 2, ms: 1000 }, 3: { n: 8, ms: 1000 }, 4: { n: 20, ms: 0 } };
+  const nval = id => { const v = val(id).trim(); return v === '' ? undefined : Number(v); };
+  const dmCfg = () => ({ c: val('dm_c').trim() || '168', scope: val('dm_sc') || 'const', centres: nval('dm_ce'), streams: nval('dm_st'), turnout: nval('dm_tu'), closeness: nval('dm_cl'), anomaly: nval('dm_an'), tallyErr: nval('dm_ta'), chaos: nval('dm_ch'), manual: nval('dm_ma'), mca: !!($('#dm_mca') || {}).checked });
+  const dmRow = x => `<div class="rank" style="grid-template-columns:1fr auto"><span><b>${esc(x.e)}</b> ${esc(x.name)} ${chip(x.state, x.state === 'open' ? 'ok' : '')}<br><progress id="dmp_${x.e}" max="${x.tot || 1}" value="${x.cur}" style="width:16rem"></progress> <small class="mut" id="dmt_${x.e}">${x.cur}/${x.tot} results${x.ex ? ` · ${x.ex} excluded` : ''}</small></span>
+    <span>${x.state === 'open' && x.run !== 'done' ? (dm.run[x.e] ? `<button class="btn" data-act="dmPause" data-e="${x.e}">Pause</button>` : `<button class="btn pri" data-act="dmRun" data-e="${x.e}">Run</button>`) : ''}${x.state !== 'sealed' ? `<button class="btn" data-act="dmFinish" data-e="${x.e}">Finish &amp; seal</button>` : ''}<button class="btn" data-act="dmTv" data-e="${x.e}">📺 Big screen</button><button class="btn" data-act="dmReset" data-e="${x.e}">Wipe</button></span></div>`;
+  async function dmList() {
+    if (!$('#rdm')) return;
+    try { const l = await api('/root/demo', { action: 'list' }); $('#rdm').innerHTML = (l.rows.length ? l.rows.map(dmRow).join('') : '<span>No demo running.</span>') + `<div class="mut mt">Today: ${l.used}/${l.cap} simulated results used (free-tier guard) · up to ${l.max} demos at once${l.rows.length ? ' · <button class="btn" data-act="dmWipeAll">wipe all demo data</button>' : ''}</div>`; }
+    catch (e) { $('#rdm').innerHTML = `<div class="note r">${esc(e.message)}</div>`; }
+  }
+  function dmGo(e) {
+    if (dm.run[e]) return; dm.run[e] = 1;
+    const tick = async () => {
+      if (!dm.run[e] || D.curPath !== '/results/root') { dm.run[e] = 0; return; }
+      const lv = INT[val('dm_int')] || INT[2];
+      try {
+        const r = await api('/root/demo', { action: 'step', e, n: lv.n }, { retries: 0 });
+        const b = $('#dmp_' + e), t = $('#dmt_' + e); if (b) b.value = r.cur; if (t) t.textContent = `${r.cur}/${r.tot} results${r.chaos ? ' · chaos: ' + r.chaos : ''}`;
+        if (r.run !== 'run') { dm.run[e] = 0; D.toast('Demo finished: close and seal it, or wipe it'); dmList(); return; }
+      } catch (x) { dm.run[e] = 0; err(x); dmList(); return; }
+      setTimeout(tick, lv.ms);
+    };
+    tick();
+  }
+  D.act('dmStart', el => run(async () => { const r = await api('/root/demo', { action: 'start', type: el.dataset.t, ...dmCfg() }); D.toast(`Demo ${r.e} ready: ${r.tot} results (≈${r.est.firestoreWrites} Firestore writes)`); await dmList(); dmGo(r.e); }));
+  D.act('dmRun', el => { dmGo(el.dataset.e); dmList(); });
+  D.act('dmPause', el => { dm.run[el.dataset.e] = 0; dmList(); });
+  D.act('dmFinish', el => { if (!confirm('Close and seal this demo election?')) return; dm.run[el.dataset.e] = 0; run(async () => { await api('/root/demo', { action: 'finish', e: el.dataset.e }); await dmList(); }, 'Demo closed and sealed'); });
+  D.act('dmReset', el => { if (!confirm('Wipe this demo completely? (real elections are never touched)')) return; dm.run[el.dataset.e] = 0; run(async () => { await api('/root/demo', { action: 'reset', e: el.dataset.e }, { timeout: 60000 }); await dmList(); scrLoad(); }, 'Wiped'); });
+  D.act('dmWipeAll', () => { if (!confirm('Wipe ALL demo data? (real elections are never touched)')) return; Object.keys(dm.run).forEach(k => { dm.run[k] = 0; }); run(async () => { await api('/root/demo', { action: 'reset', all: true }, { timeout: 60000 }); await dmList(); scrLoad(); }, 'All demo data wiped'); });
+  D.act('dmTv', el => run(async () => { const r = await api('/root/screen', { action: 'create', nm: 'Demo screen', e: el.dataset.e }); showLink(r); scrLoad(); }));
+
+  const sc = { tok: {} }, link = t => `${location.origin}/screen.html#k=${t}`;
+  const scrCardHTML = () => sec('Big screens (TV, projector, HDMI laptop)', `
+    <div class="note">A screen link is secret, shows <b>one device at a time</b>, and only ever shows results. Cable: open the link on a laptop wired to the TV. Wireless: send the link to the TV's browser. Kick the device, switch the link off, or get a fresh link at any time.</div>
+    <div class="row mt">${inp('sc_nm', 'screen name', 12)}<select id="sc_e"><option value="">Auto: latest open election</option></select>${inp('sc_r', 'pin one race (blank = rotate)', 14)}${nv('sc_h', 'Valid hours', 24, 3)}<button class="btn pri" data-act="scNew">Create link</button></div>
+    <div id="rsl" class="mt"></div><div id="rsc" class="mt mut">Loading…</div>`);
+  function showLink(r) {
+    sc.tok[r.id] = r.token; const l = link(r.token);
+    $('#rsl').innerHTML = `<div class="note g"><b>Link (shown once):</b><br><code style="word-break:break-all;font-size:1.05em">${esc(l)}</code><div class="row mt"><button class="btn pri" data-act="scCopy" data-id="${r.id}">Copy link</button><button class="btn" data-act="scOpen" data-id="${r.id}">Open here (HDMI / cable)</button></div><div class="mut">Valid ${r.hours} h. Lost it? Press “New link” on the row below.</div></div>`;
+  }
+  async function scrLoad() {
+    if (!$('#rsc')) return;
+    try {
+      const [l, el] = await Promise.all([api('/root/screen', { action: 'list' }), api('/admin/results/election', { action: 'list' })]); const sel = $('#sc_e');
+      if (sel && sel.options.length < 2) el.rows.forEach(x => { const o = document.createElement('option'); o.value = x.e; o.textContent = `${x.e} · ${x.name}`; sel.appendChild(o); });
+      $('#rsc').innerHTML = l.rows.length ? l.rows.map(x => `<div class="rank" style="grid-template-columns:1fr auto"><span><b>${esc(x.nm)}</b> ${chip(x.st === 'active' ? (x.inUse ? 'IN USE' : 'READY') : x.st.toUpperCase(), x.st === 'active' ? 'ok' : 'bad')} <small class="mut">${esc(x.e || 'auto')}${x.r ? ' · ' + esc(x.r) : ''} · until ${new Date(x.exp).toLocaleString('en-KE', { dateStyle: 'short', timeStyle: 'short' })}</small></span><span>
+        ${sc.tok[x.id] && x.st === 'active' ? `<button class="btn" data-act="scCopy" data-id="${x.id}">Copy</button><button class="btn" data-act="scOpen" data-id="${x.id}">Open here</button>` : ''}${x.st === 'active' ? `<button class="btn" data-act="scSet" data-id="${x.id}">Switch</button><button class="btn" data-act="scKick" data-id="${x.id}">Kick device</button><button class="btn" data-act="scNewLink" data-id="${x.id}">New link</button><button class="btn" data-act="scRevoke" data-id="${x.id}">Switch off</button>` : ''}</span></div>`).join('') + '<div class="mt"><button class="btn" data-act="scPurge">remove old links</button></div>' : 'No screen links yet.';
+    } catch (e) { $('#rsc').innerHTML = `<div class="note r">${esc(e.message)}</div>`; }
+  }
+  const copy = t => (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(t).then(() => D.toast('Link copied')).catch(() => prompt('Copy this link', t)) : prompt('Copy this link', t));
+  D.act('scNew', () => run(async () => { const r = await api('/root/screen', { action: 'create', nm: val('sc_nm'), e: val('sc_e'), r: val('sc_r').trim(), hours: Number(val('sc_h')) || 24 }); showLink(r); scrLoad(); }));
+  D.act('scCopy', el => copy(link(sc.tok[el.dataset.id])));
+  D.act('scOpen', el => { window.open(link(sc.tok[el.dataset.id]), '_blank'); });
+  D.act('scKick', el => run(async () => { await api('/root/screen', { action: 'kick', id: el.dataset.id }); scrLoad(); }, 'Device kicked: the next device can take the seat'));
+  D.act('scRevoke', el => { if (!confirm('Switch this link off for good? The screen goes blank on its next refresh.')) return; run(async () => { await api('/root/screen', { action: 'revoke', id: el.dataset.id }); delete sc.tok[el.dataset.id]; scrLoad(); }, 'Link switched off'); });
+  D.act('scNewLink', el => run(async () => { const r = await api('/root/screen', { action: 'rotate', id: el.dataset.id }); delete sc.tok[el.dataset.id]; showLink(r); scrLoad(); }, 'Old link is dead; new link below'));
+  D.act('scSet', el => { const e = prompt('Election id to show (blank = latest open election)'); if (e === null) return; const r = prompt('Pin one race id (blank = rotate through all races)'); if (r === null) return; run(async () => { await api('/root/screen', { action: 'set', id: el.dataset.id, e: e.trim(), r: r.trim() }); scrLoad(); }, 'Screen updated'); });
+  D.act('scPurge', () => run(async () => { await api('/root/screen', { action: 'purge' }); scrLoad(); }));
 
   /* ================= big screen ================= */
   const tv = { i: 0, stop: [] };
