@@ -197,6 +197,8 @@
     async pollRecount(pid) { return api('/root/polls/recount', { pid }, { retries: 0 }); },
     async setAdminStatus(email, status) { await api('/admin/admins/status', { email, status }); return B.listAdmins(); },
     async addVillage(wardCode, name) { await api('/admin/geo/add-village', { wardCode, name }); D.geo.addVillage(wardCode, name); },
+    rapi: (p, b, o) => api(p, b, o),   // results module: raw API access (POST by default; {method:'GET', auth:false} for public)
+    async watch(path, cb) { const f = await sdk(); if (!f.rtdb) return () => { }; return f.db.onValue(f.db.ref(f.rtdb, path), s => cb(s.val()), e => D.warn('rtdb', 'watch denied ' + path, e && e.code)); },
     async logs() { const [a, e] = await Promise.all([api('/root/logs/audit', {}), api('/root/logs/errors', {})]); return { audit: a.rows.map(r => ({ t: r.t, role: r.role, action: r.action, target: r.target })), errors: e.rows.map(r => ({ t: r.t, ref: r.ref, role: r.role, route: r.route, message: r.msg })) }; },
     logError(e) { try { fetch(C.apiBase + '/log/error', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...e, ua: navigator.userAgent, ver: C.version }), keepalive: true }); } catch (x) { /* ignore */ } },
     award() { }, hasMe: () => true, sim() { }

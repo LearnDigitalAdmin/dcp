@@ -1,0 +1,1230 @@
+diff --git a/CONTRACT.md b/CONTRACT.md
+index 43bd3ca..68db104 100644
+--- a/CONTRACT.md
++++ b/CONTRACT.md
+@@ -305,12 +305,12 @@ KPIs: total, today (vs yesterday), 7 days, Google-linked %, youth (18–35) %, w
+ **Switches (root only):** `kill.voices` stops new messages (inbox and replies stay); `kill.updates` hides updates/events and stops publishing and RSVP (removal still works); `kill.aspirantEdit` (campaign silence) also freezes agent publishing, removal and replies; `kill.aspirants` hides all of it from the public.
+ **Not built:** editor FAQ, drafts, themed/measurable promises (Phase 4 anchors on the existing manifesto item ids).
+ 
+-### 11.7 M4 Opinion polls *(Phase 2)*
+-- Poll = question, type (aspirant race for a position/area, or issue), **required candidate list** (cannot publish without ≥2 candidates for aspirant polls), open/close dates, scope (ward/constituency), disclosure block.
+-- **Hide-until-vote:** results endpoints return `locked:true` with no numbers until the caller has a vote record for that poll; the vote and the reveal are one call. Cached aggregates are never served to non-voters (separate endpoint, no edge cache).
+-- One vote per member per poll (`pollVotes/{pollId}_{memberId}`), editable until close optional; vote tallies in RTDB counters.
+-- **`isNomCampaign`** (root flag) opens/closes **nomination** opinion polls globally; other polls follow their own dates. Auto-blackout of published results near `nominationDate`/`electionDate` (§8.7).
+-- Points: participation only (`poll_vote`), **identical whichever option is chosen** (never reward a choice).
++### 11.7 M4 Opinion polls *(built; routes `/polls/*`, `/public/polls`, `/admin/polls/*`, `/root/polls/recount`)*
++- **Poll** = question, `kind` (`nom`: open only while root flag `isNomCampaign` is on; `open`: own dates), `aud` (`member`, or `public` = root only), optional `position` + `areaCode` (MCA = ward, MP = constituency, Woman Rep/Senator/Governor = county; members only ever see polls of their own area), **2 to 12 candidates required** (aspirant-linked or typed). Per-poll status `draft|live|paused|closed`; only root pauses/resumes (per-poll kill switch). After the first vote the race, candidates and audience are frozen.
++- **Hide-until-vote:** `/polls/list`, `/polls/results` and `/polls/vote` return numbers only when the caller has a ballot; the vote call returns the results. `/public/polls` (edge cached) carries options of public polls and only titles of member polls (teasers that call non-members to join), never counts.
++- **One ballot per poll**, stored under an HMAC key that differs per poll (no account id in the ballot). A vote can be changed **3 days after the last vote**, never earlier. Public polls need a verified Google email (Gmail dots/plus aliases count as one person), Turnstile on every vote, and a per-IP-per-poll daily cap. Staff accounts cannot vote.
++- **Blackout:** results to members, public voters and the big screen are hidden from `pollBlackoutDays` (default 5, root sets 0-14) before `nominationDate` and `electionDate` through that day. Root/special consoles always see results. Switches: `kill.polls, voting, results, resultsPublic` (+ `bigScreen` for the screen).
++- **Tracking (staff):** per option totals, by ward, sex, youth (<=35) and day, plus candidate popularity pooled across polls; big screen at `#/tv/polls` (staff signs in on the display). Points: `poll_vote`, first vote only, identical whichever option is chosen. Repair: root `recount` (poll must not be open).
+ 
+ ### 11.8 M5 Primaries (nominations) results: *the critical module* *(Phase 3)*
+ **Actors:** **party agents** (ours) at each polling station. *(IEBC ROs/POs are IEBC officials; this system never calls our users that.)* Candidate agents may observe their own aspirant's totals.
+@@ -334,7 +334,7 @@ Invite-only; root adds special admins; special adds candidate/party agents; clai
+ 
+ ### 11.10 M7 Flags, dates, kill switches *(Phase 1, built)*
+ Root-only. Flags in RTDB `ops/flags` (public subset mirrored to `public/flags`, cached ≤20 s per function instance):
+-`lockdown, readOnly, kill{selfRegister, adminRegister, import, signIn, referrals, points, publicStats, bigScreen, polls, voting, results, resultsPublic, uploads, export, aspirants, aspirantEdit, voices, updates}, isNomCampaign, nominationDate, electionDate, target, scope{level,code}, liveBoost, requirePhoneLast4, minRegDate`.
++`lockdown, readOnly, kill{selfRegister, adminRegister, import, signIn, referrals, points, publicStats, bigScreen, polls, voting, results, resultsPublic, uploads, export, aspirants, aspirantEdit, voices, updates}, isNomCampaign, nominationDate, electionDate, target, scope{level,code}, liveBoost, requirePhoneLast4, minRegDate, pollBlackoutDays`.
+ **Non-destructive by construction:** a switch only refuses new operations (HTTP 503 `FEATURE_OFF`) and hides UI; data is untouched. Root always passes the guard so root can repair. **Data operations** (all soft): quarantine/restore a batch, soft-delete a member, move a member's ward, merge duplicate records, bulk reassign registrar. *Hard erase* exists only as an explicit root script for legal deletion requests.
+ 
+ ### 11.11 M8 Gamification & sharing *(Phase 1, built; see §12)*
+diff --git a/database.rules.json b/database.rules.json
+index c41b841..339d3d5 100644
+--- a/database.rules.json
++++ b/database.rules.json
+@@ -42,6 +42,10 @@
+     },
+ 
+     "aspIdx": {},
++    "poll": {},
++    "pv": {},
++    "pt": {},
++    "ptn": {},
+     "aspPub": {},
+     "aspWall": {},
+     "rsvp": {},
+diff --git a/docs/CONTRACT.md b/docs/CONTRACT.md
+index 43bd3ca..68db104 100644
+--- a/docs/CONTRACT.md
++++ b/docs/CONTRACT.md
+@@ -305,12 +305,12 @@ KPIs: total, today (vs yesterday), 7 days, Google-linked %, youth (18–35) %, w
+ **Switches (root only):** `kill.voices` stops new messages (inbox and replies stay); `kill.updates` hides updates/events and stops publishing and RSVP (removal still works); `kill.aspirantEdit` (campaign silence) also freezes agent publishing, removal and replies; `kill.aspirants` hides all of it from the public.
+ **Not built:** editor FAQ, drafts, themed/measurable promises (Phase 4 anchors on the existing manifesto item ids).
+ 
+-### 11.7 M4 Opinion polls *(Phase 2)*
+-- Poll = question, type (aspirant race for a position/area, or issue), **required candidate list** (cannot publish without ≥2 candidates for aspirant polls), open/close dates, scope (ward/constituency), disclosure block.
+-- **Hide-until-vote:** results endpoints return `locked:true` with no numbers until the caller has a vote record for that poll; the vote and the reveal are one call. Cached aggregates are never served to non-voters (separate endpoint, no edge cache).
+-- One vote per member per poll (`pollVotes/{pollId}_{memberId}`), editable until close optional; vote tallies in RTDB counters.
+-- **`isNomCampaign`** (root flag) opens/closes **nomination** opinion polls globally; other polls follow their own dates. Auto-blackout of published results near `nominationDate`/`electionDate` (§8.7).
+-- Points: participation only (`poll_vote`), **identical whichever option is chosen** (never reward a choice).
++### 11.7 M4 Opinion polls *(built; routes `/polls/*`, `/public/polls`, `/admin/polls/*`, `/root/polls/recount`)*
++- **Poll** = question, `kind` (`nom`: open only while root flag `isNomCampaign` is on; `open`: own dates), `aud` (`member`, or `public` = root only), optional `position` + `areaCode` (MCA = ward, MP = constituency, Woman Rep/Senator/Governor = county; members only ever see polls of their own area), **2 to 12 candidates required** (aspirant-linked or typed). Per-poll status `draft|live|paused|closed`; only root pauses/resumes (per-poll kill switch). After the first vote the race, candidates and audience are frozen.
++- **Hide-until-vote:** `/polls/list`, `/polls/results` and `/polls/vote` return numbers only when the caller has a ballot; the vote call returns the results. `/public/polls` (edge cached) carries options of public polls and only titles of member polls (teasers that call non-members to join), never counts.
++- **One ballot per poll**, stored under an HMAC key that differs per poll (no account id in the ballot). A vote can be changed **3 days after the last vote**, never earlier. Public polls need a verified Google email (Gmail dots/plus aliases count as one person), Turnstile on every vote, and a per-IP-per-poll daily cap. Staff accounts cannot vote.
++- **Blackout:** results to members, public voters and the big screen are hidden from `pollBlackoutDays` (default 5, root sets 0-14) before `nominationDate` and `electionDate` through that day. Root/special consoles always see results. Switches: `kill.polls, voting, results, resultsPublic` (+ `bigScreen` for the screen).
++- **Tracking (staff):** per option totals, by ward, sex, youth (<=35) and day, plus candidate popularity pooled across polls; big screen at `#/tv/polls` (staff signs in on the display). Points: `poll_vote`, first vote only, identical whichever option is chosen. Repair: root `recount` (poll must not be open).
+ 
+ ### 11.8 M5 Primaries (nominations) results: *the critical module* *(Phase 3)*
+ **Actors:** **party agents** (ours) at each polling station. *(IEBC ROs/POs are IEBC officials; this system never calls our users that.)* Candidate agents may observe their own aspirant's totals.
+@@ -334,7 +334,7 @@ Invite-only; root adds special admins; special adds candidate/party agents; clai
+ 
+ ### 11.10 M7 Flags, dates, kill switches *(Phase 1, built)*
+ Root-only. Flags in RTDB `ops/flags` (public subset mirrored to `public/flags`, cached ≤20 s per function instance):
+-`lockdown, readOnly, kill{selfRegister, adminRegister, import, signIn, referrals, points, publicStats, bigScreen, polls, voting, results, resultsPublic, uploads, export, aspirants, aspirantEdit, voices, updates}, isNomCampaign, nominationDate, electionDate, target, scope{level,code}, liveBoost, requirePhoneLast4, minRegDate`.
++`lockdown, readOnly, kill{selfRegister, adminRegister, import, signIn, referrals, points, publicStats, bigScreen, polls, voting, results, resultsPublic, uploads, export, aspirants, aspirantEdit, voices, updates}, isNomCampaign, nominationDate, electionDate, target, scope{level,code}, liveBoost, requirePhoneLast4, minRegDate, pollBlackoutDays`.
+ **Non-destructive by construction:** a switch only refuses new operations (HTTP 503 `FEATURE_OFF`) and hides UI; data is untouched. Root always passes the guard so root can repair. **Data operations** (all soft): quarantine/restore a batch, soft-delete a member, move a member's ward, merge duplicate records, bulk reassign registrar. *Hard erase* exists only as an explicit root script for legal deletion requests.
+ 
+ ### 11.11 M8 Gamification & sharing *(Phase 1, built; see §12)*
+diff --git a/functions/src/handlers/polls.js b/functions/src/handlers/polls.js
+new file mode 100644
+index 0000000..0c20530
+--- /dev/null
++++ b/functions/src/handlers/polls.js
+@@ -0,0 +1,307 @@
++'use strict';
++/* Opinion polls. Everything is server-side; clients never touch the database.
++ * RTDB (server only, bandwidth-billed, no per-op charges):
++ *   poll/{pid}        definition: title, kind nom|open, aud member|public, position, areaCode, opts[{id,label,aid?}], opens, closes, status, ver
++ *   pv/{pid}/{vk}     one ballot: {o option, t last-vote ms, w ward, s sex, y youth, d yyyymmdd, c changes}. vk = HMAC(pepper, pid, uid|email):
++ *                     different per poll, so ballots cannot be linked across polls or back to an account from the database.
++ *   ptn/{pid}/{opt}   option totals (tiny: this is what members, the board and the big screen read)
++ *   pt/{pid}/o/{opt}  breakdowns for staff: n, w/{ward}, s/{sex}, y, d/{day}
++ * Hide-until-vote: only /polls/vote and /polls/results ever return numbers to a member, and only when that member has a ballot. */
++const crypto = require('crypto');
++const admin = require('firebase-admin');
++const A = require('../shared/aspirant');
++const PL = require('../shared/poll');
++const { create: createGeo } = require('../shared/geo');
++const geoData = require('../shared/geo-nakuru');
++const secrets = require('../lib/secrets');
++const { hmacHex, sha256 } = require('../lib/crypto');
++const points = require('../lib/points');
++const { guard } = require('../lib/flags');
++const { AppError, E } = require('../lib/errors');
++const { audit } = require('../lib/audit');
++const { enforce } = require('../lib/ratelimit');
++const { verifyTurnstile } = require('../lib/turnstile');
++const { requireRole, requireRecentAuth } = require('../lib/auth');
++const { logLine } = require('../lib/trace');
++
++const rt = () => admin.database();
++const inc = n => admin.database.ServerValue.increment(n);
++const geoFor = flags => createGeo(geoData, flags.scope);
++const STAFF = ['root', 'special'];
++const COOL = PL.L.changeAfterMs;
++const dayKey = now => PL.today(now).replace(/-/g, '');
++const checkPid = id => { const s = String(id || ''); if (!PL.PID_RE.test(s)) throw E.badRequest('Unknown poll'); return s; };
++const off = ctx => { if ((ctx.flags.kill.polls || ctx.flags.lockdown) && !(ctx.user && ctx.user.role === 'root')) throw E.off('Opinion polls'); };
++
++/* ---------- small per-instance caches (keep database reads low) ---------- */
++let pollsC = null, pollsAt = 0, idxC = null, idxAt = 0;
++async function allPolls(force) {
++  if (force || !pollsC || Date.now() - pollsAt > 10000) {
++    const v = (await rt().ref('poll').once('value')).val() || {};
++    for (const [pid, p] of Object.entries(v)) p.pid = pid;
++    pollsC = v; pollsAt = Date.now();
++  }
++  return pollsC;
++}
++async function aspIndex() { if (!idxC || Date.now() - idxAt > 30000) { idxC = (await rt().ref('aspIdx').once('value')).val() || {}; idxAt = Date.now(); } return idxC; }
++const totC = new Map();
++async function totals(poll) { // {n, rows[{id,label,aid,n,pct}]} from the tiny ptn node, cached 5s
++  let hit = totC.get(poll.pid);
++  if (!hit || Date.now() - hit.t > 5000) { hit = { t: Date.now(), v: (await rt().ref(`ptn/${poll.pid}`).once('value')).val() || {} }; if (totC.size > 300) totC.clear(); totC.set(poll.pid, hit); }
++  const rows = poll.opts.map(o => ({ id: o.id, label: o.label, aid: o.aid || '', n: Math.max(0, hit.v[o.id] || 0) }));
++  const n = rows.reduce((a, r) => a + r.n, 0);
++  rows.forEach(r => { r.pct = n ? Math.round(r.n * 1000 / n) / 10 : 0; });
++  return { n, rows };
++}
++
++/* ---------- who is voting ---------- */
++const mem = new Map(); // positive results only, 2 min: a new joiner must be able to vote straight away
++async function memberOf(user) {
++  if (user.role !== 'member') return null;
++  const hit = mem.get(user.uid); if (hit && Date.now() - hit.t < 120000) return hit.v;
++  const profile = (await rt().ref(`users/${user.uid}`).once('value')).val();
++  if (!profile) return null;
++  const q = await admin.firestore().collection('members').where('uid', '==', user.uid).limit(1).get();
++  const member = q.docs.length ? q.docs[0].data() : null;
++  if (!member || member.status !== 'active') return null;
++  const v = { profile, member }; if (mem.size > 2000) mem.clear(); mem.set(user.uid, { t: Date.now(), v });
++  return v;
++}
++const eligible = (p, member) => p.aud === 'public' || (!!member && (!p.position || A.livesIn(member, p.position, p.areaCode)));
++const vkey = (p, user) => hmacHex(secrets.ID_PEPPER.value(), `pv:${p.pid}:${p.aud}`, p.aud === 'public' ? PL.normEmail(user.email) : user.uid).slice(0, 24);
++const ballotRef = (p, user) => rt().ref(`pv/${p.pid}/${vkey(p, user)}`);
++
++/* ---------- shapes ---------- */
++function view(p, geo, idx, ph) {
++  return {
++    pid: p.pid, title: p.title, kind: p.kind, aud: p.aud, position: p.position, posLabel: p.position ? A.POSITIONS[p.position].label : '', areaName: p.position ? A.areaName(geo, p.position, p.areaCode) : '',
++    phase: ph, opens: p.opens, closes: p.closes, opts: p.opts.map(o => ({ id: o.id, label: o.label, aid: o.aid || '', photoV: o.aid && idx[o.aid] ? idx[o.aid].photoV || 0 : 0 }))
++  };
++}
++const teaser = (p, geo) => ({ pid: p.pid, title: p.title, posLabel: p.position ? A.POSITIONS[p.position].label : '', areaName: p.position ? A.areaName(geo, p.position, p.areaCode) : '' });
++
++/** What a voter may see: numbers, or the reason there are none. Never called for someone without a ballot. */
++async function reveal(ctx, p) {
++  if (p.aud === 'public' ? ctx.flags.kill.resultsPublic : ctx.flags.kill.results) return { hidden: 'off' };
++  if (PL.blackout(ctx.flags)) return { hidden: 'blackout' };
++  return totals(p);
++}
++
++/* ---------- public (cached at the edge): public polls + teasers for member polls ---------- */
++async function publicList(ctx) {
++  if (ctx.flags.kill.polls || ctx.flags.lockdown) return { polls: [], teasers: [] };
++  const [all, idx] = await Promise.all([allPolls(), aspIndex()]), geo = geoFor(ctx.flags), polls = [], teasers = [];
++  for (const p of Object.values(all)) {
++    if (PL.phase(p, ctx.flags) !== 'open') continue;
++    if (p.aud === 'public') polls.push(view(p, geo, idx, 'open')); else teasers.push(teaser(p, geo));
++  }
++  return { polls: polls.slice(0, 12), teasers: teasers.slice(0, 12) };
++}
++
++/* ---------- signed-in: my polls (only those I may vote in, ward-scoped for MCA) ---------- */
++async function list(ctx) {
++  const { user, flags } = ctx; off(ctx);
++  if (user.role !== 'member') return { polls: [], teasers: [], staff: true };
++  const [all, idx, j] = await Promise.all([allPolls(), aspIndex(), memberOf(user)]), geo = geoFor(flags), cand = [], teasers = [];
++  for (const p of Object.values(all)) {
++    const ph = PL.phase(p, flags);
++    if (!PL.VOTER_PHASES.includes(ph)) continue;
++    if (p.aud === 'member' && !j) { if (ph === 'open') teasers.push(teaser(p, geo)); continue; }
++    if (eligible(p, j && j.member) && !(p.aud === 'public' && !user.email)) cand.push([p, ph]);
++  }
++  const top = cand.slice(0, 40), recs = await Promise.all(top.map(([p]) => ballotRef(p, user).once('value').then(s => s.val())));
++  const polls = [];
++  for (let i = 0; i < top.length; i++) {
++    const [p, ph] = top[i], rec = recs[i];
++    if (ph !== 'open' && !rec) continue; // closed polls are shown only to people who took part
++    polls.push({ ...view(p, geo, idx, ph), mine: rec ? rec.o : null, canChangeAt: rec ? rec.t + COOL : 0, res: rec ? await reveal(ctx, p) : null });
++  }
++  return { polls, teasers: teasers.slice(0, 12), member: !!j };
++}
++
++/* ---------- vote (and change of vote) + reveal in one call ---------- */
++const tallyPaths = (pid, r, sign) => {
++  const b = `pt/${pid}/o/${r.o}`, u = { [`ptn/${pid}/${r.o}`]: sign, [`${b}/n`]: sign, [`${b}/w/${r.w || 'ext'}`]: sign, [`${b}/s/${r.s || 'X'}`]: sign, [`${b}/d/${r.d}`]: sign };
++  if (r.y) u[`${b}/y`] = sign;
++  return u;
++};
++async function vote(ctx, body) {
++  const { user, flags } = ctx;
++  guard(flags, { feature: 'voting', mutating: true, role: user.role }); off(ctx);
++  if (user.role !== 'member') throw E.forbidden('Staff accounts cannot vote in polls');
++  const pid = checkPid(body.pid), opt = String(body.opt || '');
++  const poll = (await allPolls())[pid];
++  if (!poll) throw E.notFound('Poll not found');
++  if (PL.phase(poll, flags) !== 'open') throw new AppError(409, 'POLL_CLOSED', 'This poll is not open for voting');
++  if (!poll.opts.some(o => o.id === opt)) throw E.badRequest('Pick one of the options');
++  await enforce(`pollip:${ctx.ip}`, 200, 3600);
++  await enforce(`pollu:${user.uid}`, 40, 3600);
++  const j = await memberOf(user);
++  if (poll.aud === 'public') {
++    if (!user.email) throw E.forbidden('Sign in with a Google account that has a verified email');
++    await verifyTurnstile(body.turnstile, ctx.ip);
++    await enforce(`pollpip:${pid}:${sha256(ctx.ip || '-').slice(0, 16)}`, 25, 86400); // shared mobile IPs exist: a cap, not a one-per-IP rule
++  } else {
++    if (!j) throw new AppError(403, 'JOIN_FIRST', 'Join the movement first: only members can vote in this poll');
++    if (!eligible(poll, j.member)) throw E.forbidden('This poll is for members of ' + A.areaName(geoFor(flags), poll.position, poll.areaCode));
++  }
++  const m = j && j.member, now = Date.now();
++  const rec = { o: opt, t: now, w: m ? m.wardCode : '', s: m ? (m.sex === 'F' ? 'F' : 'M') : 'X', y: m && m.yob && new Date().getFullYear() - m.yob <= 35 ? 1 : 0, d: dayKey(now) };
++  const ref = ballotRef(poll, user);
++  let prev = null, why = null, cur0 = null;
++  const r = await ref.transaction(cur => {
++    prev = null; why = null; cur0 = cur;
++    if (!cur) return rec;
++    if (cur.o === opt) { why = 'same'; return; }
++    if (now - cur.t < COOL) { why = 'wait'; return; }
++    prev = cur; return { ...rec, c: (cur.c || 0) + 1 };
++  });
++  if (!r.committed) {
++    const last = r.snapshot.val() || cur0 || {};
++    if (why === 'same') throw E.conflict('That is already your vote', { canChangeAt: last.t + COOL });
++    throw new AppError(409, 'VOTE_LOCKED', 'You can change your vote 3 days after your last vote', { canChangeAt: last.t + COOL });
++  }
++  const upd = {};
++  for (const [p, n] of Object.entries(tallyPaths(pid, rec, 1))) upd[p] = inc(n);
++  if (prev) for (const [p, n] of Object.entries(tallyPaths(pid, prev, -1))) upd[p] = inc(n);
++  try { await rt().ref().update(upd); }
++  catch (e) { await ref.set(prev || null).catch(() => { }); throw e; } // never leave a ballot that the counters do not know about
++  totC.delete(pid);
++  if (!prev && j && !flags.kill.points) await points.award(user.uid, 'poll_vote', j.profile).catch(e => logLine('WARNING', 'poll points failed', { msg: String(e.message).slice(0, 80) })); // same points whichever option is chosen
++  return { ok: true, changed: !!prev, mine: opt, canChangeAt: now + COOL, res: await reveal(ctx, poll) };
++}
++
++/** Numbers appear only for someone who already has a ballot in this poll. */
++async function results(ctx, body) {
++  const { user } = ctx; off(ctx);
++  if (user.role !== 'member') throw E.forbidden('Staff see results in the admin area');
++  const poll = (await allPolls())[checkPid(body.pid)];
++  if (!poll || !PL.VOTER_PHASES.includes(PL.phase(poll, ctx.flags))) throw E.notFound('Poll not found');
++  if (poll.aud === 'public' && !user.email) return { locked: true };
++  const rec = (await ballotRef(poll, user).once('value')).val();
++  if (!rec) return { locked: true };
++  return { mine: rec.o, canChangeAt: rec.t + COOL, res: await reveal(ctx, poll) };
++}
++
++/* ---------- staff: board, detail, save, status, delete, recount ---------- */
++const staff = ctx => requireRole(ctx.user, STAFF);
++const sorted = all => Object.values(all).sort((a, b) => (b.t || 0) - (a.t || 0)).slice(0, 100);
++const boardC = {};
++async function board(ctx, body) {
++  staff(ctx); const screen = !!body.screen, role = ctx.user.role;
++  if (screen) { // the big screen is a publication: it obeys the blackout and the big-screen switch
++    if (ctx.flags.kill.bigScreen && role !== 'root') return { hidden: 'off' };
++    if (PL.blackout(ctx.flags)) return { hidden: 'blackout' };
++  }
++  const key = screen ? 's' : 'a', hit = boardC[key];
++  if (hit && Date.now() - hit.t < 10000) return hit.v;
++  const geo = geoFor(ctx.flags), idx = await aspIndex(), list = sorted(await allPolls(true)).filter(p => !screen || PL.phase(p, ctx.flags) === 'open' || p.status === 'closed');
++  const rows = await Promise.all(list.map(async p => {
++    const t = await totals(p);
++    return { ...view(p, geo, idx, PL.phase(p, ctx.flags)), status: p.status, ver: p.ver, n: t.n, opts: t.rows.map(r => ({ ...r, photoV: idx[r.aid] ? idx[r.aid].photoV || 0 : 0 })), areaCode: p.areaCode };
++  }));
++  const v = { rows, flags: { isNomCampaign: !!ctx.flags.isNomCampaign, blackout: PL.blackout(ctx.flags), kill: { polls: ctx.flags.kill.polls, voting: ctx.flags.kill.voting, results: ctx.flags.kill.results, resultsPublic: ctx.flags.kill.resultsPublic } } };
++  boardC[key] = { t: Date.now(), v };
++  return v;
++}
++async function detail(ctx, body) {
++  staff(ctx);
++  const poll = (await allPolls(true))[checkPid(body.pid)]; if (!poll) throw E.notFound('Poll not found');
++  const t = (await rt().ref(`pt/${poll.pid}/o`).once('value')).val() || {};
++  return { pid: poll.pid, title: poll.title, opts: poll.opts.map(o => { const x = t[o.id] || {}; return { id: o.id, label: o.label, aid: o.aid || '', n: x.n || 0, w: x.w || {}, s: x.s || {}, y: x.y || 0, d: x.d || {} }; }) };
++}
++
++async function build(ctx, body, position, areaCode, opts, existing) {
++  const geo = geoFor(ctx.flags), idx = await aspIndex();
++  const r = PL.validatePoll({ ...body, position, areaCode, opts }, { geo });
++  if (!r.ok) throw E.badRequest(r.errors[0].m);
++  const v = r.value;
++  for (const o of v.opts) if (o.aid) {
++    const a = idx[o.aid]; // active aspirants only (aspIdx holds live profiles)
++    if (!a) throw E.badRequest('A chosen aspirant is not active');
++    if (v.position && (a.position !== v.position || a.areaCode !== v.areaCode)) throw E.badRequest('An aspirant belongs to a different race');
++    o.label = a.name;
++  }
++  if (v.aud === 'public' && ctx.user.role !== 'root') throw E.forbidden('Only root creates public polls');
++  const pid = existing ? existing.pid : crypto.randomBytes(8).toString('hex');
++  const doc = { ...v, status: existing ? existing.status : 'draft', ver: (existing ? existing.ver : 0) + 1, t: existing ? existing.t : Date.now(), by: existing ? existing.by : ctx.user.uid };
++  return { pid, doc };
++}
++async function votesIn(pid) { return Object.values((await rt().ref(`ptn/${pid}`).once('value')).val() || {}).reduce((a, n) => a + Math.max(0, n), 0); }
++
++async function save(ctx, body) {
++  staff(ctx); guard(ctx.flags, { feature: 'polls', mutating: true, role: ctx.user.role });
++  const all = await allPolls(true);
++  if (!body.pid) { // create, or one poll per area for a whole position ("*")
++    const geo = geoFor(ctx.flags), idx = await aspIndex(), made = [], skipped = [];
++    const areas = body.areaCode === '*' && body.position ? A.areas(geo, String(body.position)) : null;
++    if (body.areaCode === '*' && !areas) throw E.badRequest('Choose a position for an all-areas poll');
++    for (const ar of areas || [{ code: body.areaCode, name: '' }]) {
++      const opts = areas ? Object.values(idx).filter(a => a.position === body.position && a.areaCode === ar.code).slice(0, PL.L.maxOpts).map(a => ({ aid: a.aid })) : body.opts;
++      if (areas && opts.length < 2) { skipped.push(ar.name); continue; }
++      const { pid, doc } = await build(ctx, body, body.position, ar.code, opts, null);
++      await rt().ref(`poll/${pid}`).set(doc); made.push(pid);
++    }
++    if (!made.length) throw E.badRequest('No area has two or more active aspirants yet');
++    pollsC = null; await audit(ctx, 'polls.create', made[0], { n: made.length, aud: body.aud === 'public' ? 'public' : 'member' });
++    return { ok: true, created: made, skipped };
++  }
++  const pid = checkPid(body.pid), ex = all[pid]; if (!ex) throw E.notFound('Poll not found');
++  if (ex.aud === 'public') requireRole(ctx.user, ['root']);
++  if (ex.status === 'paused') requireRole(ctx.user, ['root']);
++  const { doc } = await build(ctx, body, body.position, body.areaCode, body.opts, ex);
++  if (await votesIn(pid)) { // once people have voted, the question's shape is frozen: only title, dates and status can move
++    const sig = d => JSON.stringify([d.kind, d.aud, d.position, d.areaCode, d.opts.map(o => [o.id, o.label, o.aid || ''])]);
++    if (sig(doc) !== sig(ex)) throw E.conflict('Voting has started: candidates, race and audience can no longer change');
++  }
++  const r = await rt().ref(`poll/${pid}`).transaction(cur => (cur && cur.ver === +body.ver ? doc : undefined));
++  if (!r.committed) throw E.conflict('Someone else changed this poll. Reload and try again.');
++  pollsC = null; delete boardC.a; delete boardC.s;
++  await audit(ctx, 'polls.update', pid, { ver: doc.ver });
++  return { ok: true, pid, ver: doc.ver };
++}
++
++async function status(ctx, body) {
++  staff(ctx); guard(ctx.flags, { feature: 'polls', mutating: true, role: ctx.user.role });
++  const pid = checkPid(body.pid), s = String(body.status || ''), p = (await allPolls(true))[pid];
++  if (!p) throw E.notFound('Poll not found');
++  if (!PL.STATUSES.includes(s)) throw E.badRequest('Unknown status');
++  if ((s === 'paused' || p.status === 'paused' || p.aud === 'public') && ctx.user.role !== 'root') throw E.forbidden('Only root can pause, resume or run public polls');
++  if (s === 'draft' && await votesIn(pid)) throw E.conflict('A poll with votes cannot go back to draft: close it instead');
++  const r = await rt().ref(`poll/${pid}`).transaction(cur => (cur && cur.ver === +body.ver ? { ...cur, status: s, ver: cur.ver + 1 } : undefined));
++  if (!r.committed) throw E.conflict('Someone else changed this poll. Reload and try again.');
++  pollsC = null; delete boardC.a; delete boardC.s;
++  await audit(ctx, 'polls.status', pid, { from: p.status, to: s });
++  return { ok: true, ver: r.snapshot.val().ver };
++}
++
++async function remove(ctx, body) { // root only, fresh sign-in, title typed; a live poll must be closed or paused first
++  requireRole(ctx.user, ['root']); requireRecentAuth(ctx.user, 300);
++  const pid = checkPid(body.pid), p = (await allPolls(true))[pid]; if (!p) throw E.notFound('Poll not found');
++  if (String(body.confirm || '').trim() !== p.title) throw E.badRequest('Type the poll title to confirm');
++  if (PL.phase(p, ctx.flags) === 'open') throw E.conflict('Close or pause the poll first');
++  await rt().ref().update({ [`poll/${pid}`]: null, [`pv/${pid}`]: null, [`pt/${pid}`]: null, [`ptn/${pid}`]: null });
++  pollsC = null; totC.delete(pid); delete boardC.a; delete boardC.s;
++  await audit(ctx, 'polls.delete', pid, { votes: 'removed' });
++  return { ok: true };
++}
++
++/** Rebuild counters from the ballots (repair tool). Only when nobody can be voting. */
++async function recount(ctx, body) {
++  requireRole(ctx.user, ['root']);
++  const pid = checkPid(body.pid), p = (await allPolls(true))[pid]; if (!p) throw E.notFound('Poll not found');
++  if (PL.phase(p, ctx.flags) === 'open') throw E.conflict('Pause or close the poll before recounting');
++  const snap = await rt().ref(`pv/${pid}`).once('value'), pt = {}, ptn = {};
++  const bump = (o, path) => { let n = o; path.forEach((k, i) => { if (i === path.length - 1) n[k] = (n[k] || 0) + 1; else n = n[k] = n[k] || {}; }); };
++  snap.forEach(c => {
++    const r = c.val(); if (!p.opts.some(o => o.id === r.o)) return;
++    ptn[r.o] = (ptn[r.o] || 0) + 1;
++    bump(pt, [r.o, 'n']); bump(pt, [r.o, 'w', r.w || 'ext']); bump(pt, [r.o, 's', r.s || 'X']); bump(pt, [r.o, 'd', r.d]); if (r.y) bump(pt, [r.o, 'y']);
++  });
++  await rt().ref().update({ [`ptn/${pid}`]: ptn, [`pt/${pid}/o`]: pt });
++  totC.delete(pid); delete boardC.a; delete boardC.s;
++  await audit(ctx, 'polls.recount', pid, { ballots: Object.values(ptn).reduce((a, n) => a + n, 0) });
++  return { ok: true, n: Object.values(ptn).reduce((a, n) => a + n, 0) };
++}
++
++module.exports = { publicList, list, vote, results, board, detail, save, status, remove, recount };
+diff --git a/functions/src/handlers/root.js b/functions/src/handlers/root.js
+index 6a039f2..7ce75d7 100644
+--- a/functions/src/handlers/root.js
++++ b/functions/src/handlers/root.js
+@@ -14,6 +14,7 @@ async function setFlags(ctx, body) {
+   const p = body.patch || {}, cur = merge((await admin.database().ref('ops/flags').once('value')).val()), next = { ...cur, kill: { ...cur.kill } };
+   for (const k of BOOL) if (k in p) next[k] = !!p[k];
+   for (const k of ['nominationDate', 'electionDate', 'minRegDate']) if (k in p) { if (!DATE.test(p[k])) throw E.badRequest(`${k} must be YYYY-MM-DD`); next[k] = p[k]; }
++  if ('pollBlackoutDays' in p) { const n = Math.round(+p.pollBlackoutDays); if (!(n >= 0 && n <= 14)) throw E.badRequest('Blackout days must be 0 to 14'); next.pollBlackoutDays = n; }
+   if ('target' in p) { const n = Math.round(+p.target); if (!(n > 0 && n < 1e8)) throw E.badRequest('Bad target'); next.target = n; }
+   if (p.kill) for (const [k, v] of Object.entries(p.kill)) { if (!(k in DEFAULTS.kill)) throw E.badRequest(`Unknown switch ${k}`); next.kill[k] = !!v; }
+   if (p.scope) { if (!['constituency', 'county', 'national'].includes(p.scope.level)) throw E.badRequest('Bad scope'); next.scope = { level: p.scope.level, code: String(p.scope.code || '') }; }
+diff --git a/functions/src/lib/flags.js b/functions/src/lib/flags.js
+index 138f049..f521742 100644
+--- a/functions/src/lib/flags.js
++++ b/functions/src/lib/flags.js
+@@ -10,7 +10,7 @@ const DEFAULTS = {
+   kill: { selfRegister: false, adminRegister: false, import: false, signIn: false, referrals: false, points: false,
+     publicStats: false, bigScreen: false, polls: false, voting: false, results: false, resultsPublic: false, uploads: false, export: false, aspirants: false, aspirantEdit: false, voices: false, updates: false },
+   isNomCampaign: false, nominationDate: '2027-05-08', electionDate: '2027-08-10',
+-  target: 20000, scope: { level: 'constituency', code: '168' }, liveBoost: false, requirePhoneLast4: false, minRegDate: '2025-05-01'
++  target: 20000, scope: { level: 'constituency', code: '168' }, liveBoost: false, requirePhoneLast4: false, minRegDate: '2025-05-01', pollBlackoutDays: 5
+ };
+ let cache = null, at = 0;
+ 
+diff --git a/functions/src/router.js b/functions/src/router.js
+index 9a8d695..2fa7cd9 100644
+--- a/functions/src/router.js
++++ b/functions/src/router.js
+@@ -16,6 +16,7 @@ const pub = require('./handlers/public');
+ const meH = require('./handlers/me');
+ const asp = require('./handlers/aspirants');
+ const vox = require('./handlers/voices');
++const polls = require('./handlers/polls');
+ 
+ // auth: 'none' | 'user' (any signed-in) ; roles are enforced inside handlers; strict = check token revocation
+ const ROUTES = {
+@@ -26,6 +27,16 @@ const ROUTES = {
+   'GET /public/aspirant': { h: asp.publicOne, auth: 'none', cache: 'public, max-age=30, s-maxage=60' },
+   'GET /public/aspirant-photo': { h: asp.publicPhoto, auth: 'none', cache: 'public, max-age=3600, s-maxage=3600' },
+   'GET /public/updates': { h: asp.publicUpdates, auth: 'none', cache: 'public, max-age=30, s-maxage=60' },
++  'GET /public/polls': { h: polls.publicList, auth: 'none', cache: 'public, max-age=20, s-maxage=30, stale-while-revalidate=60' },
++  'POST /polls/list': { h: polls.list, auth: 'user' },
++  'POST /polls/vote': { h: polls.vote, auth: 'user' },
++  'POST /polls/results': { h: polls.results, auth: 'user' },
++  'POST /admin/polls/board': { h: polls.board, auth: 'user', strict: true },
++  'POST /admin/polls/detail': { h: polls.detail, auth: 'user', strict: true },
++  'POST /admin/polls/save': { h: polls.save, auth: 'user', strict: true },
++  'POST /admin/polls/status': { h: polls.status, auth: 'user', strict: true },
++  'POST /admin/polls/delete': { h: polls.remove, auth: 'user', strict: true },
++  'POST /root/polls/recount': { h: polls.recount, auth: 'user', strict: true },
+   'POST /voices/send': { h: vox.send, auth: 'user' },
+   'POST /voices/mine': { h: vox.mine, auth: 'user' },
+   'POST /events/rsvp': { h: vox.rsvp, auth: 'user' },
+@@ -65,7 +76,7 @@ const ROUTES = {
+   'POST /log/error': { h: clientError, auth: 'optional' }
+ };
+ // Reserved for later phases (see CONTRACT.md section 11): editor extras, polls, primaries results.
+-const LATER = [/^\/editor/, /^\/polls/, /^\/results/, /^\/stations/];
++const LATER = [/^\/editor/, /^\/results/, /^\/stations/];
+ 
+ async function clientError(ctx, body) {
+   await enforce(`cerr:${ctx.ip}`, 20, 60);
+diff --git a/functions/src/shared/poll.js b/functions/src/shared/poll.js
+new file mode 100644
+index 0000000..ff2227b
+--- /dev/null
++++ b/functions/src/shared/poll.js
+@@ -0,0 +1,74 @@
++/* Opinion polls: limits, validation, phase and blackout rules. ONE source of truth: the server enforces it, the browser reuses it. */
++(function (root, factory) {
++  const A = typeof module === 'object' && module.exports ? require('./aspirant') : root.DCPShared.aspirant;
++  const api = factory(A);
++  if (typeof module === 'object' && module.exports) module.exports = api;
++  else { root.DCPShared = root.DCPShared || {}; root.DCPShared.poll = api; }
++})(typeof self !== 'undefined' ? self : this, function (A) {
++  const L = { title: 120, label: 60, minOpts: 2, maxOpts: 12, changeAfterMs: 3 * 864e5, maxDays: 366 };
++  const KINDS = ['nom', 'open'];            // nom = follows the root flag isNomCampaign; open = independent, own dates
++  const AUD = ['member', 'public'];          // public polls are created by root only
++  const STATUSES = ['draft', 'live', 'paused', 'closed']; // paused = root's per-poll kill switch
++  const PID_RE = /^[a-f0-9]{16}$/, DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
++  const today = A.today;                    // Kenya date (UTC+3)
++  const clean = A.clean;
++
++  const validDate = s => { if (!DATE_RE.test(s)) return false; const d = new Date(s + 'T00:00:00Z'); return !isNaN(d) && d.toISOString().slice(0, 10) === s; };
++  const shiftDay = (iso, n) => new Date(Date.parse(iso + 'T00:00:00Z') + n * 864e5).toISOString().slice(0, 10);
++
++  /** Same person, many Gmail spellings: a.b+x@gmail.com == ab@gmail.com. Used only to stop duplicate public votes. */
++  function normEmail(e) {
++    let s = String(e || '').trim().toLowerCase(); const at = s.lastIndexOf('@'); if (at < 1) return '';
++    let u = s.slice(0, at), d = s.slice(at + 1);
++    u = u.replace(/\+.*$/, ''); if (d === 'googlemail.com') d = 'gmail.com'; if (d === 'gmail.com') u = u.replace(/\./g, '');
++    return u + '@' + d;
++  }
++
++  /** Returns {ok, errors:[{f,m}], value}. Unknown keys are dropped. Options keep ids o1..oN (immutable once voting starts). */
++  function validatePoll(input, ctx) {
++    const i = input || {}, errors = [], v = {}, bad = (f, m) => errors.push({ f, m });
++    v.title = clean(i.title, L.title); if (v.title.length < 6) bad('title', 'Write the question (at least 6 characters)');
++    v.kind = KINDS.includes(i.kind) ? i.kind : 'open'; v.aud = AUD.includes(i.aud) ? i.aud : 'member';
++    if (v.kind === 'nom' && v.aud === 'public') bad('aud', 'Nomination polls are for members only');
++    v.position = i.position ? String(i.position) : '';
++    if (v.position && !A.POSITIONS[v.position]) bad('position', 'Unknown position');
++    v.areaCode = v.position ? String(i.areaCode || '') : '';
++    if (v.position && ctx.geo && !A.areas(ctx.geo, v.position).some(x => x.code === v.areaCode)) bad('areaCode', 'Choose the area for this position');
++    const raw = Array.isArray(i.opts) ? i.opts : [], seen = new Set(), opts = [];
++    for (const r of raw) {
++      const aid = r && r.aid ? String(r.aid) : '', label = clean(r && r.label, L.label);
++      if (aid && !A.ID_RE.test(aid)) { bad('opts', 'Bad candidate'); continue; }
++      if (!label && !aid) continue;
++      const k = (aid || label.toLowerCase()); if (seen.has(k)) { bad('opts', `"${label}" is listed twice`); continue; }
++      seen.add(k); opts.push({ id: 'o' + (opts.length + 1), label: label || '?', ...(aid ? { aid } : {}) }); // label for aid options is replaced by the server with the ballot name
++    }
++    if (opts.length < L.minOpts) bad('opts', 'Candidates are required: add at least 2');
++    if (opts.length > L.maxOpts) bad('opts', `At most ${L.maxOpts} options`);
++    v.opts = opts;
++    if (v.kind === 'open') {
++      v.opens = String(i.opens || ''); v.closes = String(i.closes || '');
++      if (!validDate(v.opens) || !validDate(v.closes)) bad('opens', 'Set valid open and close dates');
++      else if (v.closes < v.opens) bad('closes', 'Closing date is before the opening date');
++      else if ((Date.parse(v.closes) - Date.parse(v.opens)) / 864e5 > L.maxDays) bad('closes', 'A poll can run for at most a year');
++    } else { v.opens = ''; v.closes = ''; }
++    return { ok: !errors.length, errors, value: v };
++  }
++
++  /** draft | scheduled | open | closed | waiting (nomination poll while isNomCampaign is off) | paused */
++  function phase(p, flags, now) {
++    if (p.status === 'draft') return 'draft';
++    if (p.status === 'paused') return 'paused';
++    if (p.status === 'closed') return 'closed';
++    if (p.kind === 'nom') return flags.isNomCampaign ? 'open' : 'waiting';
++    const t = today(now);
++    return t < p.opens ? 'scheduled' : t > p.closes ? 'closed' : 'open';
++  }
++  /** Publication blackout: the run-up to nomination day and election day, day itself included (default 5 days, root can set 0-14). */
++  function blackout(flags, now) {
++    const t = today(now), n = Math.max(0, Math.min(14, flags.pollBlackoutDays == null ? 5 : Math.round(+flags.pollBlackoutDays) || 0));
++    return [flags.nominationDate, flags.electionDate].some(d => validDate(d || '') && t <= d && t >= shiftDay(d, -n));
++  }
++  const VOTER_PHASES = ['open', 'closed', 'waiting'];
++
++  return { L, KINDS, AUD, STATUSES, PID_RE, validDate, shiftDay, normEmail, validatePoll, phase, blackout, today, VOTER_PHASES, POSITIONS: A.POSITIONS };
++});
+diff --git a/functions/test/polls.test.js b/functions/test/polls.test.js
+new file mode 100644
+index 0000000..d05ab9d
+--- /dev/null
++++ b/functions/test/polls.test.js
+@@ -0,0 +1,151 @@
++'use strict';
++/* Opinion polls through the real router: hide-until-vote, one ballot, 3-day change, ward scope, blackout, kill switches, public polls. */
++const fake = require('./support/fake-firebase');
++process.env.ID_PEPPER = 'test-pepper';
++process.env.DATA_KEYS = JSON.stringify({ current: 'k1', keys: { k1: Buffer.alloc(32, 7).toString('base64') } });
++const test = require('node:test'), assert = require('node:assert/strict');
++const { handle } = require('../src/router');
++const { invalidate } = require('../src/lib/flags');
++console.log = () => { }; console.warn = () => { };
++
++async function call(token, path, body, method = 'POST') {
++  const [p, qs] = path.split('?');
++  const out = { status: 0, body: null };
++  const res = { set() { return res; }, status(s) { out.status = s; return res; }, send(b) { out.body = typeof b === 'string' ? JSON.parse(b) : b; return res; }, end() { return res; } };
++  await handle({ method, path: '/api' + p, query: Object.fromEntries(new URLSearchParams(qs || '')), headers: token ? { authorization: 'Bearer ' + token } : {}, body, ip: '1.1.1.1' }, res);
++  return out;
++}
++const ok = async (...a) => { const r = await call(...a); assert.equal(r.status, 200, `${a[1]} -> ${r.status} ${JSON.stringify(r.body)}`); return r.body; };
++const no = async (status, ...a) => { const r = await call(...a); assert.equal(r.status, status, `${a[1]} -> ${r.status} ${JSON.stringify(r.body)}`); return r.body; };
++const get = path => ok(null, path, null, 'GET');
++const flags = f => { fake.write('ops/flags', f); invalidate(); };
++const JPG = 'data:image/jpeg;base64,' + Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(200, 1)]).toString('base64');
++const person = (idNo, surname, sex, wardCode) => ({ cid: 'c' + idNo, idNo, surname, otherNames: 'JANE', dob: '14051990', sex, phone: '0712345678', wardCode, regDate: '2026-12-01' });
++const signIn = async (token, uid, email) => { fake.user(token, uid, email); await ok(token, '/auth/claim', {}); };
++const ahead = days => new Date(Date.now() + days * 864e5).toISOString().slice(0, 10);
++const voice = (aid, text = 'Please fix the borehole at Mirera.') => ({ aid, topic: 'Water', text });
++
++let a1, a2, wardPoll, countyPoll, nomPoll, pubPoll;
++const POL = (o = {}) => ({ title: 'Who should be our MCA candidate?', kind: 'open', aud: 'member', opens: ahead(-1), closes: ahead(10), ...o });
++const setFlags = f => { flags(f); };
++const ballotKey = () => Object.keys(fake.read('pv/' + wardPoll) || {})[0];
++
++test.before(async () => {
++  fake.user('root', 'r1', 'root@x.org', 'root'); fake.user('special', 's1', 'sp@x.org', 'special');
++  await ok('special', '/admin/members/register-batch', { source: 'admin', items: [person('30000001', 'KAMAU', 'F', '0837'), person('30000002', 'OTIENO', 'M', '0837'), person('30000003', 'WAFULA', 'F', '0837'), person('30000004', 'MAINA', 'M', '0838')] });
++  const mk = async idNo => { const r = await ok('special', '/admin/aspirants/create', { idNo, position: 'MCA', areaCode: '0837', consent: true }); await ok('special', '/admin/aspirants/photo', { aid: r.aid, data: JPG }); await ok('special', '/admin/aspirants/manifesto', { aid: r.aid, items: [{ h: 'Water', b: 'Boreholes' }] }); await ok('special', '/admin/aspirants/status', { aid: r.aid, status: 'active' }); return r.aid; };
++  a1 = await mk('30000001'); a2 = await mk('30000002');
++  for (const [t, idNo] of [['m1', '30000003'], ['m2', '30000004']]) { fake.user(t, 'u' + t, t + '@x.org'); assert.equal((await ok(t, '/member/reconcile', { idNo, dob: '14051990' })).status, 'merged'); }
++  fake.user('guest', 'ug', 'g@x.org');
++  fake.user('p1', 'up1', 'jo.hn@gmail.com'); fake.user('p2', 'up2', 'john+vote@gmail.com'); fake.user('p3', 'up3', 'other@gmail.com');
++});
++
++test('creating: candidates required, public polls are root only, nothing is visible as a draft', async () => {
++  await no(400, 'special', '/admin/polls/save', POL({ position: 'MCA', areaCode: '0837', opts: [{ aid: a1 }] }));
++  await no(400, 'special', '/admin/polls/save', POL({ position: 'MCA', areaCode: '0837', opts: [{ aid: a1 }, { aid: 'f'.repeat(20) }] }));      // not an active aspirant
++  await no(403, 'special', '/admin/polls/save', POL({ aud: 'public', opts: [{ label: 'Yes' }, { label: 'No' }] }));
++  await no(403, 'm1', '/admin/polls/save', POL({ opts: [{ label: 'Yes' }, { label: 'No' }] }));
++  await no(400, 'root', '/admin/polls/save', POL({ kind: 'nom', aud: 'public', opts: [{ label: 'Yes' }, { label: 'No' }] }));
++  wardPoll = (await ok('special', '/admin/polls/save', POL({ position: 'MCA', areaCode: '0837', opts: [{ aid: a1 }, { aid: a2 }] }))).created[0];
++  const bulk = await ok('special', '/admin/polls/save', POL({ title: 'MCA race, every ward', position: 'MCA', areaCode: '*' }));
++  assert.equal(bulk.created.length, 1); assert.ok(bulk.skipped.length >= 1);                                                                 // wards with <2 aspirants are skipped, not invented
++  nomPoll = (await ok('special', '/admin/polls/save', POL({ kind: 'nom', title: 'Nomination: MCA flag bearer', position: 'MCA', areaCode: '0837', opts: [{ aid: a1 }, { aid: a2 }] }))).created[0];
++  pubPoll = (await ok('root', '/admin/polls/save', POL({ aud: 'public', title: 'Is water our biggest issue?', opts: [{ label: 'Yes' }, { label: 'No' }] }))).created[0];
++  assert.deepEqual((await ok('m1', '/polls/list', {})).polls, []);                                                                           // drafts are invisible
++  for (const pid of [wardPoll, nomPoll, pubPoll]) { const v = fake.read('poll/' + pid).ver; await ok(pid === pubPoll ? 'root' : 'special', '/admin/polls/status', { pid, status: 'live', ver: v }); }
++});
++
++test('hide-until-vote, ward scope, join call, staff cannot vote', async () => {
++  setFlags({});
++  const l1 = await ok('m1', '/polls/list', {});
++  const mine = l1.polls.find(p => p.pid === wardPoll);
++  assert.ok(mine && mine.mine === null && mine.res === null && !('n' in mine));                                                              // no numbers before voting
++  assert.ok(!l1.polls.some(p => p.pid === nomPoll));                                                                                         // nomination poll waits for isNomCampaign
++  assert.deepEqual(await ok('m1', '/polls/results', { pid: wardPoll }), { locked: true });
++  assert.ok(!(await ok('m2', '/polls/list', {})).polls.some(p => p.pid === wardPoll));                                                       // other ward never sees it
++  await no(403, 'm2', '/polls/vote', { pid: wardPoll, opt: 'o1' });
++  const g = await ok('guest', '/polls/list', {}); assert.ok(g.teasers.some(t => t.pid === wardPoll) && !g.polls.some(p => p.pid === wardPoll));
++  assert.equal((await no(403, 'guest', '/polls/vote', { pid: wardPoll, opt: 'o1' })).error.code, 'JOIN_FIRST');
++  for (const t of ['root', 'special']) await no(403, t, '/polls/vote', { pid: wardPoll, opt: 'o1' });
++  await no(401, null, '/polls/vote', { pid: wardPoll, opt: 'o1' });
++  const pub = await get('/public/polls'); assert.ok(JSON.stringify(pub).indexOf('"n"') < 0 && pub.teasers.some(t => t.pid === wardPoll));       // cached edge copy carries no counts and no member-poll options
++  assert.ok(pub.teasers.every(t => !t.opts));
++});
++
++test('vote reveals results; one ballot; change only after 3 days; counters follow', async () => {
++  await no(400, 'm1', '/polls/vote', { pid: wardPoll, opt: 'o9' });
++  const v = await ok('m1', '/polls/vote', { pid: wardPoll, opt: 'o1' });
++  assert.equal(v.res.n, 1); assert.equal(v.res.rows[0].n, 1); assert.equal(v.mine, 'o1');
++  assert.equal((await no(409, 'm1', '/polls/vote', { pid: wardPoll, opt: 'o1' })).error.code, 'CONFLICT');
++  assert.equal((await no(409, 'm1', '/polls/vote', { pid: wardPoll, opt: 'o2' })).error.code, 'VOTE_LOCKED');
++  assert.equal((await ok('m1', '/polls/results', { pid: wardPoll })).res.n, 1);
++  assert.equal(fake.read('led/um1') && Object.values(fake.read('led/um1')).filter(x => x.a === 'poll_vote').length, 1);                     // points on the first vote
++  const k = ballotKey(), rec = fake.read(`pv/${wardPoll}/${k}`); assert.ok(!JSON.stringify(rec).includes('um1'));                           // no account id in the ballot
++  fake.write(`pv/${wardPoll}/${k}/t`, rec.t - 4 * 864e5);
++  const c = await ok('m1', '/polls/vote', { pid: wardPoll, opt: 'o2' });
++  assert.equal(c.changed, true); assert.equal(c.res.n, 1); assert.equal(c.res.rows[1].n, 1); assert.equal(c.res.rows[0].n, 0);
++  assert.equal(Object.values(fake.read('led/um1')).filter(x => x.a === 'poll_vote').length, 1);                                              // changing a vote earns nothing
++});
++
++test('nomination polls follow isNomCampaign', async () => {
++  await no(409, 'm1', '/polls/vote', { pid: nomPoll, opt: 'o1' });
++  setFlags({ isNomCampaign: true });
++  await ok('m1', '/polls/vote', { pid: nomPoll, opt: 'o1' });
++  setFlags({ isNomCampaign: false });
++  assert.equal((await no(409, 'm1', '/polls/vote', { pid: nomPoll, opt: 'o2' })).error.code, 'POLL_CLOSED');
++  assert.equal((await ok('m1', '/polls/results', { pid: nomPoll })).res.n, 1);                                                               // voters keep their results after it closes
++  setFlags({});
++});
++
++test('blackout and kill switches', async () => {
++  const today = new Date(Date.now() + 3 * 3600e3).toISOString().slice(0, 10);
++  setFlags({ electionDate: today });
++  const r = await ok('m1', '/polls/results', { pid: wardPoll }); assert.equal(r.res.hidden, 'blackout');
++  await ok('special', '/admin/polls/board', {});                                                                                              // staff always see results
++  assert.equal((await ok('special', '/admin/polls/board', { screen: true })).hidden, 'blackout');                                            // the big screen is a publication
++  setFlags({ kill: { results: true } }); assert.equal((await ok('m1', '/polls/results', { pid: wardPoll })).res.hidden, 'off');
++  setFlags({ kill: { voting: true } }); await no(503, 'm2', '/polls/vote', { pid: wardPoll, opt: 'o1' });
++  setFlags({ kill: { polls: true } }); await no(503, 'm1', '/polls/list', {}); assert.deepEqual((await get('/public/polls')).polls, []);
++  setFlags({ readOnly: true }); await no(503, 'm1', '/polls/vote', { pid: wardPoll, opt: 'o1' }); setFlags({});
++});
++
++test('root pauses a poll; special cannot undo it', async () => {
++  const v = fake.read('poll/' + wardPoll).ver;
++  await no(403, 'special', '/admin/polls/status', { pid: wardPoll, status: 'paused', ver: v });
++  const p = await ok('root', '/admin/polls/status', { pid: wardPoll, status: 'paused', ver: v });
++  await no(403, 'special', '/admin/polls/status', { pid: wardPoll, status: 'live', ver: p.ver });
++  await no(404, 'm1', '/polls/results', { pid: wardPoll });                                                                                  // paused polls vanish for members
++  await ok('root', '/admin/polls/status', { pid: wardPoll, status: 'live', ver: p.ver });
++});
++
++test('public poll: any verified Google account, Gmail aliases are one person, results only after voting', async () => {
++  const pv = await ok('p1', '/polls/vote', { pid: pubPoll, opt: 'o1' }); assert.equal(pv.res.n, 1);
++  await no(409, 'p2', '/polls/vote', { pid: pubPoll, opt: 'o2' });                                                                           // jo.hn@gmail.com == john+vote@gmail.com
++  await no(409, 'p1', '/polls/vote', { pid: pubPoll, opt: 'o2' });
++  assert.equal((await ok('p3', '/polls/results', { pid: pubPoll })).locked, true);
++  fake.user('unv', 'uunv', 'x@x.org'); // email not verified is modelled by missing email
++  const r = await ok('p3', '/polls/vote', { pid: pubPoll, opt: 'o2' }); assert.equal(r.res.n, 2);
++  await no(403, 'special', '/polls/vote', { pid: pubPoll, opt: 'o1' });
++  setFlags({ kill: { resultsPublic: true } }); assert.equal((await ok('p3', '/polls/results', { pid: pubPoll })).res.hidden, 'off'); setFlags({});
++});
++
++test('staff board, filters data, freeze after votes, recount repairs, delete rules', async () => {
++  const b = await ok('special', '/admin/polls/board', {}); const row = b.rows.find(x => x.pid === wardPoll);
++  assert.equal(row.n, 1); assert.equal(row.opts[1].n, 1);
++  await no(403, 'm1', '/admin/polls/board', {});
++  const d = await ok('special', '/admin/polls/detail', { pid: wardPoll }); assert.equal(d.opts[1].w['0837'], 1); assert.equal(d.opts[1].s.F, 1);
++  const ver = fake.read('poll/' + wardPoll).ver;
++  await no(409, 'special', '/admin/polls/save', { ...POL({ position: 'MCA', areaCode: '0837', opts: [{ aid: a2 }, { aid: a1 }] }), pid: wardPoll, ver });  // candidates frozen
++  await no(409, 'special', '/admin/polls/save', { ...POL({ title: 'Reworded question text', position: 'MCA', areaCode: '0837', opts: [{ aid: a1 }, { aid: a2 }] }), pid: wardPoll, ver: ver - 1 });  // stale version
++  await ok('special', '/admin/polls/save', { ...POL({ title: 'Reworded question text', position: 'MCA', areaCode: '0837', opts: [{ aid: a1 }, { aid: a2 }] }), pid: wardPoll, ver });
++  fake.write('ptn/' + wardPoll, null);
++  await no(409, 'root', '/root/polls/recount', { pid: wardPoll });                                                                             // still open
++  await no(403, 'special', '/root/polls/recount', { pid: wardPoll });
++  const v2 = fake.read('poll/' + wardPoll).ver; await ok('root', '/admin/polls/status', { pid: wardPoll, status: 'closed', ver: v2 });
++  assert.equal((await ok('root', '/root/polls/recount', { pid: wardPoll })).n, 1);
++  assert.equal((await ok('special', '/admin/polls/board', {})).rows.find(x => x.pid === wardPoll).opts[1].n, 1);
++  await no(403, 'special', '/admin/polls/delete', { pid: wardPoll, confirm: 'x' });
++  await no(400, 'root', '/admin/polls/delete', { pid: wardPoll, confirm: 'wrong' });
++  await ok('root', '/admin/polls/delete', { pid: wardPoll, confirm: 'Reworded question text' });
++  assert.equal(fake.read('pv/' + wardPoll), null);
++});
+diff --git a/shared/poll.js b/shared/poll.js
+new file mode 100644
+index 0000000..ff2227b
+--- /dev/null
++++ b/shared/poll.js
+@@ -0,0 +1,74 @@
++/* Opinion polls: limits, validation, phase and blackout rules. ONE source of truth: the server enforces it, the browser reuses it. */
++(function (root, factory) {
++  const A = typeof module === 'object' && module.exports ? require('./aspirant') : root.DCPShared.aspirant;
++  const api = factory(A);
++  if (typeof module === 'object' && module.exports) module.exports = api;
++  else { root.DCPShared = root.DCPShared || {}; root.DCPShared.poll = api; }
++})(typeof self !== 'undefined' ? self : this, function (A) {
++  const L = { title: 120, label: 60, minOpts: 2, maxOpts: 12, changeAfterMs: 3 * 864e5, maxDays: 366 };
++  const KINDS = ['nom', 'open'];            // nom = follows the root flag isNomCampaign; open = independent, own dates
++  const AUD = ['member', 'public'];          // public polls are created by root only
++  const STATUSES = ['draft', 'live', 'paused', 'closed']; // paused = root's per-poll kill switch
++  const PID_RE = /^[a-f0-9]{16}$/, DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
++  const today = A.today;                    // Kenya date (UTC+3)
++  const clean = A.clean;
++
++  const validDate = s => { if (!DATE_RE.test(s)) return false; const d = new Date(s + 'T00:00:00Z'); return !isNaN(d) && d.toISOString().slice(0, 10) === s; };
++  const shiftDay = (iso, n) => new Date(Date.parse(iso + 'T00:00:00Z') + n * 864e5).toISOString().slice(0, 10);
++
++  /** Same person, many Gmail spellings: a.b+x@gmail.com == ab@gmail.com. Used only to stop duplicate public votes. */
++  function normEmail(e) {
++    let s = String(e || '').trim().toLowerCase(); const at = s.lastIndexOf('@'); if (at < 1) return '';
++    let u = s.slice(0, at), d = s.slice(at + 1);
++    u = u.replace(/\+.*$/, ''); if (d === 'googlemail.com') d = 'gmail.com'; if (d === 'gmail.com') u = u.replace(/\./g, '');
++    return u + '@' + d;
++  }
++
++  /** Returns {ok, errors:[{f,m}], value}. Unknown keys are dropped. Options keep ids o1..oN (immutable once voting starts). */
++  function validatePoll(input, ctx) {
++    const i = input || {}, errors = [], v = {}, bad = (f, m) => errors.push({ f, m });
++    v.title = clean(i.title, L.title); if (v.title.length < 6) bad('title', 'Write the question (at least 6 characters)');
++    v.kind = KINDS.includes(i.kind) ? i.kind : 'open'; v.aud = AUD.includes(i.aud) ? i.aud : 'member';
++    if (v.kind === 'nom' && v.aud === 'public') bad('aud', 'Nomination polls are for members only');
++    v.position = i.position ? String(i.position) : '';
++    if (v.position && !A.POSITIONS[v.position]) bad('position', 'Unknown position');
++    v.areaCode = v.position ? String(i.areaCode || '') : '';
++    if (v.position && ctx.geo && !A.areas(ctx.geo, v.position).some(x => x.code === v.areaCode)) bad('areaCode', 'Choose the area for this position');
++    const raw = Array.isArray(i.opts) ? i.opts : [], seen = new Set(), opts = [];
++    for (const r of raw) {
++      const aid = r && r.aid ? String(r.aid) : '', label = clean(r && r.label, L.label);
++      if (aid && !A.ID_RE.test(aid)) { bad('opts', 'Bad candidate'); continue; }
++      if (!label && !aid) continue;
++      const k = (aid || label.toLowerCase()); if (seen.has(k)) { bad('opts', `"${label}" is listed twice`); continue; }
++      seen.add(k); opts.push({ id: 'o' + (opts.length + 1), label: label || '?', ...(aid ? { aid } : {}) }); // label for aid options is replaced by the server with the ballot name
++    }
++    if (opts.length < L.minOpts) bad('opts', 'Candidates are required: add at least 2');
++    if (opts.length > L.maxOpts) bad('opts', `At most ${L.maxOpts} options`);
++    v.opts = opts;
++    if (v.kind === 'open') {
++      v.opens = String(i.opens || ''); v.closes = String(i.closes || '');
++      if (!validDate(v.opens) || !validDate(v.closes)) bad('opens', 'Set valid open and close dates');
++      else if (v.closes < v.opens) bad('closes', 'Closing date is before the opening date');
++      else if ((Date.parse(v.closes) - Date.parse(v.opens)) / 864e5 > L.maxDays) bad('closes', 'A poll can run for at most a year');
++    } else { v.opens = ''; v.closes = ''; }
++    return { ok: !errors.length, errors, value: v };
++  }
++
++  /** draft | scheduled | open | closed | waiting (nomination poll while isNomCampaign is off) | paused */
++  function phase(p, flags, now) {
++    if (p.status === 'draft') return 'draft';
++    if (p.status === 'paused') return 'paused';
++    if (p.status === 'closed') return 'closed';
++    if (p.kind === 'nom') return flags.isNomCampaign ? 'open' : 'waiting';
++    const t = today(now);
++    return t < p.opens ? 'scheduled' : t > p.closes ? 'closed' : 'open';
++  }
++  /** Publication blackout: the run-up to nomination day and election day, day itself included (default 5 days, root can set 0-14). */
++  function blackout(flags, now) {
++    const t = today(now), n = Math.max(0, Math.min(14, flags.pollBlackoutDays == null ? 5 : Math.round(+flags.pollBlackoutDays) || 0));
++    return [flags.nominationDate, flags.electionDate].some(d => validDate(d || '') && t <= d && t >= shiftDay(d, -n));
++  }
++  const VOTER_PHASES = ['open', 'closed', 'waiting'];
++
++  return { L, KINDS, AUD, STATUSES, PID_RE, validDate, shiftDay, normEmail, validatePoll, phase, blackout, today, VOTER_PHASES, POSITIONS: A.POSITIONS };
++});
+diff --git a/web/public/css/app.css b/web/public/css/app.css
+index aa9e556..490571d 100644
+--- a/web/public/css/app.css
++++ b/web/public/css/app.css
+@@ -94,3 +94,5 @@ textarea{resize:vertical;min-height:84px}
+ .av{width:72px;height:72px;border-radius:16px;object-fit:cover;flex:none;border:2px solid var(--g);background:var(--card2)}
+ .av.big{width:132px;height:132px;border-radius:24px}.av.ph{display:grid;place-items:center;font-size:26px;font-weight:900;color:var(--g)}
+ a.acard{display:flex;gap:12px;align-items:center;color:var(--ink)}a.acard:hover{border-color:var(--g)}
++
++.opt{display:flex;gap:10px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-radius:12px;margin:6px 0;cursor:pointer}.opt input{width:auto;margin:0}.opt.on{border-color:var(--g);background:#39ff6a14}.opt .av{width:34px;height:34px;border-radius:50%;object-fit:cover}
+diff --git a/web/public/index.html b/web/public/index.html
+index 53b10e8..0a18371 100644
+--- a/web/public/index.html
++++ b/web/public/index.html
+@@ -8,7 +8,7 @@
+ <meta name="description" content="Skiza Naivasha: join the Democracy for the Citizens Party movement.">
+ <link rel="icon" href="assets/brand/dcp-logo.png">
+ <link rel="manifest" href="manifest.webmanifest">
+-<link rel="stylesheet" href="css/app.css?v=0.3.0">
++<link rel="stylesheet" href="css/app.css?v=0.4.0">
+ </head>
+ <body>
+ <div id="app"></div>
+@@ -18,6 +18,7 @@
+ <script src="js/shared/geo-nakuru.js"></script>
+ <script src="js/shared/points.js"></script>
+ <script src="js/shared/aspirant.js"></script>
++<script src="js/shared/poll.js"></script>
+ <script src="js/config.js"></script>
+ <script src="js/core.js"></script>
+ <script src="js/outbox.js"></script>
+@@ -31,6 +32,7 @@
+ <script src="js/ui-tools.js"></script>
+ <script src="js/ui-aspirants.js"></script>
+ <script src="js/ui-voices.js"></script>
++<script src="js/ui-polls.js"></script>
+ <script src="js/app.js"></script>
+ </body>
+ </html>
+diff --git a/web/public/js/adapters/firebase.js b/web/public/js/adapters/firebase.js
+index 1a62f28..4bff99a 100644
+--- a/web/public/js/adapters/firebase.js
++++ b/web/public/js/adapters/firebase.js
+@@ -186,6 +186,15 @@
+     async removePost(aid, id) { return api('/admin/aspirants/post-remove', { aid, id }); },
+     async voiceInbox(aid, f) { return api('/admin/voices/list', { aid, ...f }); },
+     async voiceAct(aid, id, action, reply) { return api('/admin/voices/act', { aid, id, action, reply }, { retries: 0 }); },
++    async pollsPublic() { return api('/public/polls', null, { method: 'GET', auth: false, retries: 1, timeout: 10000 }); },
++    async pollsMine() { return api('/polls/list', {}, { retries: 1 }); },
++    async pollVote(pid, opt, aud) { return api('/polls/vote', { pid, opt, ...(aud === 'public' ? { turnstile: await turnstileToken('poll-vote') } : {}) }, { retries: 0 }); },
++    async pollBoard(screen) { return api('/admin/polls/board', { screen: !!screen }); },
++    async pollDetail(pid) { return api('/admin/polls/detail', { pid }); },
++    async pollSave(p) { return api('/admin/polls/save', p, { retries: 0 }); },
++    async pollStatus(pid, status, ver) { return api('/admin/polls/status', { pid, status, ver }, { retries: 0 }); },
++    async pollDelete(pid, confirm) { return api('/admin/polls/delete', { pid, confirm }, { retries: 0 }); },
++    async pollRecount(pid) { return api('/root/polls/recount', { pid }, { retries: 0 }); },
+     async setAdminStatus(email, status) { await api('/admin/admins/status', { email, status }); return B.listAdmins(); },
+     async addVillage(wardCode, name) { await api('/admin/geo/add-village', { wardCode, name }); D.geo.addVillage(wardCode, name); },
+     async logs() { const [a, e] = await Promise.all([api('/root/logs/audit', {}), api('/root/logs/errors', {})]); return { audit: a.rows.map(r => ({ t: r.t, role: r.role, action: r.action, target: r.target })), errors: e.rows.map(r => ({ t: r.t, ref: r.ref, role: r.role, route: r.route, message: r.msg })) }; },
+diff --git a/web/public/js/config.js b/web/public/js/config.js
+index 83b8bec..2c9efce 100644
+--- a/web/public/js/config.js
++++ b/web/public/js/config.js
+@@ -6,7 +6,7 @@
+ window.DCP = window.DCP || {};
+ DCP.config = {
+   mode: 'live',                       // 'live' = Firebase backend, 'demo' = local simulation (set by the demo build)
+-  version: '0.3.0',                 // keep in step with the ?v= in index.html and sw.js
++  version: '0.4.0',                 // keep in step with the ?v= in index.html and sw.js
+   scope: { level: 'constituency', code: '168' },   // or { level:'county', code:'032' } or { level:'national' }
+   brand: { logo: 'assets/brand/dcp-logo.png', party: 'DEMOCRACY FOR THE CITIZENS PARTY', slogan: 'SKIZA WAKENYA' },
+   apiBase: '/api',
+diff --git a/web/public/js/core.js b/web/public/js/core.js
+index c24857d..02f55de 100644
+--- a/web/public/js/core.js
++++ b/web/public/js/core.js
+@@ -40,8 +40,8 @@
+ 
+   /* capabilities by role (UI gating only: the server enforces the same matrix) */
+   const CAPS = {
+-    root: ['dash', 'register', 'import', 'members', 'export', 'flags', 'admins', 'logs', 'brand', 'scope', 'sim', 'quarantine', 'village', 'aspirants'],
+-    special: ['dash', 'register', 'import', 'members', 'admins', 'village', 'aspirants'],
++    root: ['dash', 'register', 'import', 'members', 'export', 'flags', 'admins', 'logs', 'brand', 'scope', 'sim', 'quarantine', 'village', 'aspirants', 'polls'],
++    special: ['dash', 'register', 'import', 'members', 'admins', 'village', 'aspirants', 'polls'],
+     candidate: ['dash', 'aspirants'], agent: ['dash'], member: [], visitor: []
+   };
+   D.role = () => (D.state.session ? D.state.session.role : 'visitor');
+diff --git a/web/public/js/shared/poll.js b/web/public/js/shared/poll.js
+new file mode 100644
+index 0000000..ff2227b
+--- /dev/null
++++ b/web/public/js/shared/poll.js
+@@ -0,0 +1,74 @@
++/* Opinion polls: limits, validation, phase and blackout rules. ONE source of truth: the server enforces it, the browser reuses it. */
++(function (root, factory) {
++  const A = typeof module === 'object' && module.exports ? require('./aspirant') : root.DCPShared.aspirant;
++  const api = factory(A);
++  if (typeof module === 'object' && module.exports) module.exports = api;
++  else { root.DCPShared = root.DCPShared || {}; root.DCPShared.poll = api; }
++})(typeof self !== 'undefined' ? self : this, function (A) {
++  const L = { title: 120, label: 60, minOpts: 2, maxOpts: 12, changeAfterMs: 3 * 864e5, maxDays: 366 };
++  const KINDS = ['nom', 'open'];            // nom = follows the root flag isNomCampaign; open = independent, own dates
++  const AUD = ['member', 'public'];          // public polls are created by root only
++  const STATUSES = ['draft', 'live', 'paused', 'closed']; // paused = root's per-poll kill switch
++  const PID_RE = /^[a-f0-9]{16}$/, DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
++  const today = A.today;                    // Kenya date (UTC+3)
++  const clean = A.clean;
++
++  const validDate = s => { if (!DATE_RE.test(s)) return false; const d = new Date(s + 'T00:00:00Z'); return !isNaN(d) && d.toISOString().slice(0, 10) === s; };
++  const shiftDay = (iso, n) => new Date(Date.parse(iso + 'T00:00:00Z') + n * 864e5).toISOString().slice(0, 10);
++
++  /** Same person, many Gmail spellings: a.b+x@gmail.com == ab@gmail.com. Used only to stop duplicate public votes. */
++  function normEmail(e) {
++    let s = String(e || '').trim().toLowerCase(); const at = s.lastIndexOf('@'); if (at < 1) return '';
++    let u = s.slice(0, at), d = s.slice(at + 1);
++    u = u.replace(/\+.*$/, ''); if (d === 'googlemail.com') d = 'gmail.com'; if (d === 'gmail.com') u = u.replace(/\./g, '');
++    return u + '@' + d;
++  }
++
++  /** Returns {ok, errors:[{f,m}], value}. Unknown keys are dropped. Options keep ids o1..oN (immutable once voting starts). */
++  function validatePoll(input, ctx) {
++    const i = input || {}, errors = [], v = {}, bad = (f, m) => errors.push({ f, m });
++    v.title = clean(i.title, L.title); if (v.title.length < 6) bad('title', 'Write the question (at least 6 characters)');
++    v.kind = KINDS.includes(i.kind) ? i.kind : 'open'; v.aud = AUD.includes(i.aud) ? i.aud : 'member';
++    if (v.kind === 'nom' && v.aud === 'public') bad('aud', 'Nomination polls are for members only');
++    v.position = i.position ? String(i.position) : '';
++    if (v.position && !A.POSITIONS[v.position]) bad('position', 'Unknown position');
++    v.areaCode = v.position ? String(i.areaCode || '') : '';
++    if (v.position && ctx.geo && !A.areas(ctx.geo, v.position).some(x => x.code === v.areaCode)) bad('areaCode', 'Choose the area for this position');
++    const raw = Array.isArray(i.opts) ? i.opts : [], seen = new Set(), opts = [];
++    for (const r of raw) {
++      const aid = r && r.aid ? String(r.aid) : '', label = clean(r && r.label, L.label);
++      if (aid && !A.ID_RE.test(aid)) { bad('opts', 'Bad candidate'); continue; }
++      if (!label && !aid) continue;
++      const k = (aid || label.toLowerCase()); if (seen.has(k)) { bad('opts', `"${label}" is listed twice`); continue; }
++      seen.add(k); opts.push({ id: 'o' + (opts.length + 1), label: label || '?', ...(aid ? { aid } : {}) }); // label for aid options is replaced by the server with the ballot name
++    }
++    if (opts.length < L.minOpts) bad('opts', 'Candidates are required: add at least 2');
++    if (opts.length > L.maxOpts) bad('opts', `At most ${L.maxOpts} options`);
++    v.opts = opts;
++    if (v.kind === 'open') {
++      v.opens = String(i.opens || ''); v.closes = String(i.closes || '');
++      if (!validDate(v.opens) || !validDate(v.closes)) bad('opens', 'Set valid open and close dates');
++      else if (v.closes < v.opens) bad('closes', 'Closing date is before the opening date');
++      else if ((Date.parse(v.closes) - Date.parse(v.opens)) / 864e5 > L.maxDays) bad('closes', 'A poll can run for at most a year');
++    } else { v.opens = ''; v.closes = ''; }
++    return { ok: !errors.length, errors, value: v };
++  }
++
++  /** draft | scheduled | open | closed | waiting (nomination poll while isNomCampaign is off) | paused */
++  function phase(p, flags, now) {
++    if (p.status === 'draft') return 'draft';
++    if (p.status === 'paused') return 'paused';
++    if (p.status === 'closed') return 'closed';
++    if (p.kind === 'nom') return flags.isNomCampaign ? 'open' : 'waiting';
++    const t = today(now);
++    return t < p.opens ? 'scheduled' : t > p.closes ? 'closed' : 'open';
++  }
++  /** Publication blackout: the run-up to nomination day and election day, day itself included (default 5 days, root can set 0-14). */
++  function blackout(flags, now) {
++    const t = today(now), n = Math.max(0, Math.min(14, flags.pollBlackoutDays == null ? 5 : Math.round(+flags.pollBlackoutDays) || 0));
++    return [flags.nominationDate, flags.electionDate].some(d => validDate(d || '') && t <= d && t >= shiftDay(d, -n));
++  }
++  const VOTER_PHASES = ['open', 'closed', 'waiting'];
++
++  return { L, KINDS, AUD, STATUSES, PID_RE, validDate, shiftDay, normEmail, validatePoll, phase, blackout, today, VOTER_PHASES, POSITIONS: A.POSITIONS };
++});
+diff --git a/web/public/js/ui-admin.js b/web/public/js/ui-admin.js
+index a97b0a6..7d6383a 100644
+--- a/web/public/js/ui-admin.js
++++ b/web/public/js/ui-admin.js
+@@ -4,7 +4,7 @@
+   const shown = {};
+   const num = (key, val, cls) => `<b class="${cls || ''}" data-cu="${key}" data-to="${val}" data-v="${shown[key] || 0}">${fmt(shown[key] || 0)}</b>`;
+   const animate = root => $$('[data-cu]', root).forEach(el => { const to = +el.dataset.to; shown[el.dataset.cu] = to; D.countUp(el, to); });
+-  const nav = () => `<div class="row mt mb">${D.can('register') ? '<a class="btn pri" href="#/admin/register">✍️ Register members</a><a class="btn" href="#/admin/import">📥 Import Excel/CSV</a>' : ''}${D.can('members') ? '<a class="btn" href="#/admin/members">👥 Members</a>' : ''}${D.can('aspirants') ? '<a class="btn" href="#/admin/aspirants">🎤 Aspirants</a>' : ''}${D.can('admins') ? '<a class="btn" href="#/admin/team">🧑‍🤝‍🧑 Team</a>' : ''}<a class="btn" href="#/tv" target="_blank" rel="noopener">📺 Big screen</a>${D.can('flags') ? '<a class="btn" href="#/admin/root">🛡️ Root console</a>' : ''}<a class="btn" href="#/admin/next">🧭 Coming next</a></div>`;
++  const nav = () => `<div class="row mt mb">${D.can('register') ? '<a class="btn pri" href="#/admin/register">✍️ Register members</a><a class="btn" href="#/admin/import">📥 Import Excel/CSV</a>' : ''}${D.can('members') ? '<a class="btn" href="#/admin/members">👥 Members</a>' : ''}${D.can('aspirants') ? '<a class="btn" href="#/admin/aspirants">🎤 Aspirants</a>' : ''}${D.can('polls') ? '<a class="btn" href="#/admin/polls">📊 Polls</a>' : ''}${D.can('admins') ? '<a class="btn" href="#/admin/team">🧑‍🤝‍🧑 Team</a>' : ''}<a class="btn" href="#/tv" target="_blank" rel="noopener">📺 Big screen</a>${D.can('flags') ? '<a class="btn" href="#/admin/root">🛡️ Root console</a>' : ''}<a class="btn" href="#/admin/next">🧭 Coming next</a></div>`;
+   D.adminNav = nav;
+ 
+   /* ---------------- Dashboard ---------------- */
+diff --git a/web/public/js/ui-polls.js b/web/public/js/ui-polls.js
+new file mode 100644
+index 0000000..aefe028
+--- /dev/null
++++ b/web/public/js/ui-polls.js
+@@ -0,0 +1,180 @@
++/* Opinion polls UI: landing section + #/polls (members, public), #/admin/polls (root/special), #/tv/polls (big screen, staff sign-in).
++ * Results are only ever shown from what the server returns after a ballot exists: the browser never decides who may see numbers. */
++(function () {
++  const D = window.DCP, $ = D.$, $$ = D.$$, esc = D.esc, fmt = D.fmt, S = window.DCPShared, PL = S.poll;
++  if (!D.backend || !D.backend.pollsPublic) return;           // demo build: no polls backend
++  const P = { data: null, at: 0, busy: null, sel: {}, loading: false };
++  const dshort = ms => new Date(ms).toLocaleDateString('en-KE', { day: 'numeric', month: 'short' });
++  const fail = (e, ctx) => D.toast((e.message || 'Failed') + ' (Ref ' + D.errRef(e, ctx) + ')', true);
++
++  /* ---------------- members & public ---------------- */
++  async function load(force) {
++    if (P.loading || (!force && P.data && Date.now() - P.at < 45000)) return;
++    P.loading = true;
++    try { const s = D.state.session; P.data = s && s.role === 'member' ? await D.backend.pollsMine() : await D.backend.pollsPublic(); P.at = Date.now(); }
++    catch (e) { if (e.code !== 'FEATURE_OFF') D.errRef(e, 'polls-load'); P.data = { polls: [], teasers: [] }; P.at = Date.now(); }
++    P.loading = false; paint();
++  }
++  const optRow = (p, o, on) => `<label class="opt ${on ? 'on' : ''}"><input type="radio" name="po_${p.pid}" value="${o.id}" data-change="pollPick" data-pid="${p.pid}" ${on ? 'checked' : ''}>${o.aid && o.photoV ? `<img class="av" src="${esc(D.backend.photoUrl(o))}" alt="" loading="lazy">` : ''}<span>${esc(o.label)}</span></label>`;
++  function resHTML(p) {
++    const r = p.res; if (!r) return '';
++    if (r.hidden === 'blackout') return '<div class="note mt">Results are hidden during the legal blackout around election days. They return afterwards.</div>';
++    if (r.hidden === 'off') return '<div class="note mt">Results are paused by HQ for now.</div>';
++    const mx = Math.max(1, ...r.rows.map(x => x.n));
++    return r.rows.map(x => `<div class="mt"><div class="row between nowrap"><span>${x.id === p.mine ? '✔ ' : ''}${esc(x.label)}</span><b>${x.pct}% <span class="mut sm">${fmt(x.n)}</span></b></div><div class="barx"><i style="width:${Math.max(2, x.n * 100 / mx)}%"></i></div></div>`).join('') + `<div class="mut sm mt">${fmt(r.n)} vote${r.n === 1 ? '' : 's'} so far</div>`;
++  }
++  function card(p) {
++    const open = p.phase === 'open', voted = !!p.mine, can = voted && Date.now() >= p.canChangeAt, sel = P.sel[p.pid] || p.mine || '';
++    const form = open && (!voted || can) ? `<div class="mt">${p.opts.map(o => optRow(p, o, sel === o.id)).join('')}</div><button class="btn pri mt" data-act="pollVote" data-pid="${p.pid}" ${P.busy === p.pid ? 'disabled' : ''}>${P.busy === p.pid ? 'Saving…' : voted ? 'Change my vote' : 'Vote'}</button>${voted ? '' : '<div class="mut sm mt">Results appear after you vote.</div>'}` : '';
++    return `<div class="card"><div class="row between nowrap"><b>${esc(p.title)}</b><span class="pill ${open ? 'ok' : 'info'}">${open ? 'Open' : 'Closed'}</span></div>
++      <div class="mut sm">${p.posLabel ? esc(p.posLabel) + ' · ' + esc(p.areaName) : 'Issue poll'}${p.aud === 'public' ? ' · open to everyone' : ' · members'}</div>
++      ${voted ? resHTML(p) : ''}${voted && open && !can ? `<div class="mut sm mt">Your vote is in. You can change it from ${dshort(p.canChangeAt)}.</div>` : ''}${form}
++      ${voted && p.aud === 'public' && P.data && !P.data.member ? '<a class="btn xs mt" href="#/join">Join the party to vote in member polls and earn points</a>' : ''}
++      <div class="mut sm mt">Opinion poll by ${esc(D.config.brand.party)}. Self-selected sample, not scientific. ${p.kind === 'nom' ? 'Runs while the nomination campaign is on.' : esc(p.opens) + ' to ' + esc(p.closes) + '.'}</div></div>`;
++  }
++  const teaserCard = t => `<div class="card"><b>${esc(t.title)}</b><div class="mut sm">${t.posLabel ? esc(t.posLabel) + ' · ' + esc(t.areaName) : 'Members poll'}</div><p class="mut">Members vote and see the results. Join to take part and earn points.</p><a class="btn pri" href="#/join">✊ Join to vote</a></div>`;
++  function html(full) {
++    const d = P.data; if (!d) return full ? '<div class="card mt c mut">Loading…</div>' : '';
++    const polls = d.polls || [], tz = d.teasers || [], lim = full ? 99 : 3;
++    if (!polls.length && !tz.length) return full ? '<div class="card mt mut">No polls are open right now. Check back soon.</div>' : '';
++    const shownP = polls.slice(0, lim);
++    return `<h2>📊 Opinion polls</h2><div class="g2">${shownP.map(card).join('')}${tz.slice(0, Math.max(0, lim - shownP.length)).map(teaserCard).join('')}</div>${!full && polls.length + tz.length > lim ? '<a class="btn mt" href="#/polls">See all polls →</a>' : ''}`;
++  }
++  function paint() { $$('[data-polls]').forEach(el => { el.innerHTML = html(el.dataset.polls === 'full'); }); }
++  D.pollsMount = (el, full) => { el.dataset.polls = full ? 'full' : 'mini'; el.innerHTML = html(full); load(false); };
++  D.view('/polls', { render: () => '<div id="pp" style="margin-top:12px"></div>', mount: m => D.pollsMount($('#pp', m), true) });
++  D.bus.on('session', () => { P.data = null; P.at = 0; P.sel = {}; });
++  D.act('pollPick', el => { P.sel[el.dataset.pid] = el.value; const c = el.closest('.card'); if (c) $$('.opt', c).forEach(l => l.classList.toggle('on', l.querySelector('input').checked)); });
++  D.act('pollVote', async el => {
++    const pid = el.dataset.pid, c = el.closest('.card'), chosen = c && $('input:checked', c), opt = P.sel[pid] || (chosen && chosen.value);
++    if (!opt) return D.toast('Pick an option first', true);
++    if (!D.state.session) { try { await D.backend.signInGoogle(); } catch (e) { return D.toast('Sign-in cancelled', true); } await load(true); P.sel[pid] = opt; }
++    const p = ((P.data || {}).polls || []).find(x => x.pid === pid);
++    if (!p) return D.toast('This poll is not open to you', true);
++    P.busy = pid; paint();
++    try { const r = await D.backend.pollVote(pid, opt, p.aud); Object.assign(p, { mine: r.mine, canChangeAt: r.canChangeAt, res: r.res }); delete P.sel[pid]; D.toast(r.changed ? 'Vote changed' : 'Vote counted. Thank you!'); }
++    catch (e) { if (e.code === 'JOIN_FIRST') { D.toast('Join the movement to vote in this poll', true); D.go('/join'); } else fail(e, 'poll-vote'); }
++    P.busy = null; paint();
++  });
++
++  /* ---------------- admin: board, popularity, editor ---------------- */
++  const AP = { b: null, asp: [], f: { pos: '', ph: '', aud: '', area: '' }, form: null };
++  const POS = () => Object.entries(PL.POSITIONS);
++  const phaseCls = { open: 'ok', closed: 'info', draft: 'warn', paused: 'bad', waiting: 'warn', scheduled: 'warn' };
++  const fRows = () => AP.b.rows.filter(r => (!AP.f.pos || r.position === AP.f.pos) && (!AP.f.ph || r.phase === AP.f.ph) && (!AP.f.aud || r.aud === AP.f.aud) && (!AP.f.area || r.areaName === AP.f.area));
++  function popularity(rows) {
++    const m = {};
++    rows.filter(r => r.n).forEach(r => r.opts.forEach(o => { if (!o.aid) return; const x = m[o.aid] = m[o.aid] || { name: o.label, n: 0, tot: 0, polls: 0 }; x.n += o.n; x.tot += r.n; x.polls++; }));
++    return Object.values(m).map(x => ({ ...x, share: x.tot ? x.n * 100 / x.tot : 0 })).sort((a, b) => b.share - a.share).slice(0, 10);
++  }
++  const sel = (id, act, val, opts) => `<select id="${id}" data-change="${act}" style="width:auto">${opts.map(([v, l]) => `<option value="${esc(v)}" ${v === val ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>`;
++  function btns(r) {
++    const root = D.role() === 'root', b = (s, l, cls) => `<button class="btn xs ${cls || ''}" data-act="apStatus" data-pid="${r.pid}" data-s="${s}">${l}</button>`;
++    const x = [`<button class="btn xs" data-act="apView" data-pid="${r.pid}">Results</button>`, `<button class="btn xs" data-act="apEdit" data-pid="${r.pid}">Edit</button>`];
++    if (r.status === 'draft') x.push(b('live', 'Go live', 'pri'));
++    if (r.status === 'live') x.push(b('closed', 'Close'));
++    if (r.status === 'closed') x.push(b('live', 'Reopen'));
++    if (root && r.status !== 'paused') x.push(b('paused', 'Pause', 'red'));
++    if (root && r.status === 'paused') x.push(b('live', 'Resume', 'pri'));
++    if (root && r.phase !== 'open') x.push(`<button class="btn xs" data-act="apRecount" data-pid="${r.pid}">Recount</button><button class="btn xs red" data-act="apDel" data-pid="${r.pid}">Delete</button>`);
++    return x.join(' ');
++  }
++  function formHTML() {
++    const f = AP.form, root = D.role() === 'root', ar = f.position ? S.aspirant.areas(D.geo, f.position) : [];
++    const cands = f.position && f.areaCode && f.areaCode !== '*' ? AP.asp.filter(a => a.position === f.position && a.areaCode === f.areaCode) : [];
++    return `<div class="card glow mt"><h3>${f.pid ? 'Edit poll' : 'New poll'}</h3>
++      <label class="f">Question</label><input id="pf_title" maxlength="${PL.L.title}" value="${esc(f.title)}" placeholder="e.g. Who should carry our flag as MCA?">
++      <div class="g2"><div><label class="f">Type</label>${sel('pf_kind', 'pfChange', f.kind, [['nom', 'Nomination (opens and closes with isNomCampaign)'], ['open', 'Independent (own dates)']])}</div>
++      <div><label class="f">Audience</label>${sel('pf_aud', 'pfChange', f.aud, [['member', 'Members only']].concat(root ? [['public', 'Public: anyone with a Google account']] : []))}</div></div>
++      <div class="g2"><div><label class="f">Position</label>${sel('pf_pos', 'pfChange', f.position, [['', 'Issue (no position)']].concat(POS().map(([k, v]) => [k, v.label])))}</div>
++      <div><label class="f">Area</label>${f.position ? sel('pf_area', 'pfChange', f.areaCode, [['', 'Choose…']].concat(f.pid ? [] : [['*', 'ALL areas (one poll each, needs 2+ active aspirants)']]).concat(ar.map(x => [x.code, x.name]))) : '<div class="mut sm">Whole scope</div>'}</div></div>
++      ${f.kind === 'open' ? `<div class="g2"><div><label class="f">Opens</label><input type="date" id="pf_open" value="${esc(f.opens)}"></div><div><label class="f">Closes</label><input type="date" id="pf_close" value="${esc(f.closes)}"></div></div>` : ''}
++      ${f.position && f.areaCode === '*' ? '<div class="note mt">Candidates are picked automatically: every active aspirant in each area. Areas with fewer than two are skipped.</div>' : `
++      ${f.position ? `<label class="f">Active aspirants in this race (tick at least two, or add names below)</label>${cands.map(a => `<label class="opt"><input type="checkbox" class="pf_asp" value="${a.aid}" ${f.picked.includes(a.aid) ? 'checked' : ''}><span>${esc(a.name)}</span></label>`).join('') || '<div class="mut sm">No active aspirants here yet.</div>'}` : ''}
++      <label class="f">${f.position ? 'Other candidates' : 'Options'} (one per line)</label><textarea id="pf_manual" rows="4" maxlength="800">${esc(f.manual)}</textarea>`}
++      <div class="row mt"><button class="btn pri" data-act="apSave">Save${f.pid ? '' : ' as draft'}</button><button class="btn" data-act="apCancel">Cancel</button></div>
++      ${f.pid ? '<div class="mut sm mt">After the first vote, candidates, race and audience are frozen. Title, dates and status can still change.</div>' : ''}</div>`;
++  }
++  function adminHTML() {
++    const b = AP.b, rows = fRows(), pop = popularity(rows), k = b.flags.kill, off = Object.keys(k).filter(x => k[x]);
++    const areas = [...new Set(b.rows.map(r => r.areaName).filter(Boolean))];
++    return `<div class="row mt"><button class="btn pri" data-act="apNew">＋ New poll</button><a class="btn" href="#/tv/polls" target="_blank" rel="noopener">📺 Poll big screen</a>
++      <span class="pill ${b.flags.isNomCampaign ? 'ok' : 'warn'}">isNomCampaign ${b.flags.isNomCampaign ? 'ON' : 'OFF'}</span>${b.flags.blackout ? '<span class="pill bad">Publication blackout</span>' : ''}${off.length ? `<span class="pill bad">Switched off: ${off.map(esc).join(', ')}</span>` : ''}</div>
++      ${AP.form ? formHTML() : ''}
++      <div class="row mt">${sel('pfl_pos', 'apFilter', AP.f.pos, [['', 'All positions']].concat(POS().map(([k2, v]) => [k2, v.label])))}${sel('pfl_area', 'apFilter', AP.f.area, [['', 'All areas']].concat(areas.map(a => [a, a])))}${sel('pfl_ph', 'apFilter', AP.f.ph, [['', 'Any status'], ['open', 'Open'], ['closed', 'Closed'], ['draft', 'Draft'], ['paused', 'Paused'], ['waiting', 'Waiting for campaign']])}${sel('pfl_aud', 'apFilter', AP.f.aud, [['', 'Members + public'], ['member', 'Members'], ['public', 'Public']])}</div>
++      ${pop.length ? `<h3>Candidate popularity <span class="mut sm">(share of votes across the polls shown)</span></h3><div class="card">${pop.map((x, i) => `<div class="mt"><div class="row between nowrap"><span><b>${i + 1}.</b> ${esc(x.name)} <span class="mut sm">${x.polls} poll${x.polls > 1 ? 's' : ''} · ${fmt(x.n)} votes</span></span><b>${x.share.toFixed(1)}%</b></div><div class="barx"><i style="width:${Math.max(2, x.share)}%"></i></div></div>`).join('')}</div>` : ''}
++      <h3>Polls</h3><div class="card tw"><table><thead><tr><th>Poll</th><th>Status</th><th>Votes</th><th>Leading</th><th></th></tr></thead><tbody>${rows.map(r => { const top = r.n ? [...r.opts].sort((a, c) => c.n - a.n)[0] : null; return `<tr><td><b>${esc(r.title)}</b><div class="mut sm">${r.posLabel ? esc(r.posLabel) + ' · ' + esc(r.areaName) : 'Issue'} · ${r.aud === 'public' ? 'public' : 'members'} · ${r.kind === 'nom' ? 'nomination' : esc(r.opens) + ' to ' + esc(r.closes)}</div></td><td><span class="pill ${phaseCls[r.phase] || ''}">${esc(r.phase)}</span></td><td>${fmt(r.n)}</td><td>${top ? `${esc(top.label)} <span class="mut sm">${top.pct}%</span>` : '–'}</td><td style="white-space:normal">${btns(r)}</td></tr>`; }).join('') || '<tr><td colspan="5" class="mut">No polls match.</td></tr>'}</tbody></table></div>
++      <p class="mut sm">Opinion Polls Act: results shown to members and on the big screen are hidden automatically in the days before nomination day and election day (root sets the window). Staff always see results here.</p>`;
++  }
++  const repaint = () => { const v = $('#apv'); if (v) { const y = scrollY; v.innerHTML = adminHTML(); scrollTo(0, y); } };
++  async function loadBoard() { AP.b = await D.backend.pollBoard(false); try { if (!AP.asp.length) AP.asp = await D.backend.aspirants(); } catch (e) { /* aspirant pages may be off */ } repaint(); }
++  const run = (n, fn) => D.act(n, async (...a) => { try { await fn(...a); } catch (e) { fail(e, n); if (AP.b) loadBoard().catch(() => { }); } });
++  D.view('/admin/polls', {
++    render() { const g = D.needAdmin('polls'); if (g) return g; return `<h2 style="margin-top:16px">Opinion polls</h2>${D.adminNav()}<div id="apv"><div class="card c mut">Loading…</div></div>`; },
++    mount() { if (D.can('polls')) loadBoard().catch(e => { const v = $('#apv'); if (v) v.innerHTML = `<div class="note r">Could not load polls (Ref ${D.errRef(e)})</div>`; }); }
++  });
++  const val = id => { const e = $('#' + id); return e ? e.value : ''; };
++  const readForm = () => { const f = AP.form; f.title = val('pf_title') || f.title; f.kind = val('pf_kind') || f.kind; f.aud = val('pf_aud') || f.aud; f.position = $('#pf_pos') ? val('pf_pos') : f.position; f.areaCode = f.position ? (val('pf_area') || '') : ''; f.opens = $('#pf_open') ? val('pf_open') : f.opens; f.closes = $('#pf_close') ? val('pf_close') : f.closes; f.manual = $('#pf_manual') ? val('pf_manual') : f.manual; f.picked = $$('.pf_asp').filter(x => x.checked).map(x => x.value); if (f.aud === 'public') f.kind = 'open'; };
++  D.act('apFilter', () => { AP.f = { pos: val('pfl_pos'), area: val('pfl_area'), ph: val('pfl_ph'), aud: val('pfl_aud') }; repaint(); });
++  D.act('pfChange', () => { const o = AP.form.position; readForm(); if (AP.form.position !== o) { AP.form.areaCode = ''; AP.form.picked = []; } repaint(); });
++  D.act('apNew', () => { AP.form = { title: '', kind: 'open', aud: 'member', position: '', areaCode: '', opens: D.todayISO(), closes: D.addDays(D.todayISO(), 14), picked: [], manual: '' }; repaint(); });
++  D.act('apCancel', () => { AP.form = null; repaint(); });
++  D.act('apEdit', el => { const r = AP.b.rows.find(x => x.pid === el.dataset.pid); AP.form = { pid: r.pid, ver: r.ver, title: r.title, kind: r.kind, aud: r.aud, position: r.position, areaCode: r.areaCode || '', opens: r.opens || D.todayISO(), closes: r.closes || D.addDays(D.todayISO(), 14), picked: r.opts.filter(o => o.aid).map(o => o.aid), manual: r.opts.filter(o => !o.aid).map(o => o.label).join('\n') }; repaint(); scrollTo(0, 0); });
++  run('apSave', async () => {
++    readForm(); const f = AP.form, opts = f.areaCode === '*' ? [] : f.picked.map(aid => ({ aid })).concat(f.manual.split('\n').map(s => s.trim()).filter(Boolean).map(label => ({ label })));
++    const r = await D.backend.pollSave({ pid: f.pid, ver: f.ver, title: f.title, kind: f.kind, aud: f.aud, position: f.position, areaCode: f.areaCode, opens: f.opens, closes: f.closes, opts });
++    D.toast(r.created ? `${r.created.length} poll${r.created.length > 1 ? 's' : ''} saved as draft${r.skipped && r.skipped.length ? `; skipped (under 2 aspirants): ${r.skipped.join(', ')}` : ''}` : 'Saved'); AP.form = null; await loadBoard();
++  });
++  run('apStatus', async el => {
++    const r = AP.b.rows.find(x => x.pid === el.dataset.pid), s = el.dataset.s;
++    if (['closed', 'paused'].includes(s) && !confirm(s === 'paused' ? 'Pause this poll for everyone? Voters stop seeing it until you resume.' : 'Close this poll? Voting stops; voters keep their results.')) return;
++    await D.backend.pollStatus(r.pid, s, r.ver); D.toast('Updated'); await loadBoard();
++  });
++  run('apDel', async el => { const r = AP.b.rows.find(x => x.pid === el.dataset.pid), t = prompt(`Delete this poll and ALL its votes? Type the exact title to confirm:\n${r.title}`); if (t == null) return; await D.backend.pollDelete(r.pid, t); D.toast('Deleted'); await loadBoard(); });
++  run('apRecount', async el => { const r = await D.backend.pollRecount(el.dataset.pid); D.toast(`Recounted ${fmt(r.n)} ballots`); await loadBoard(); });
++
++  /* detail: filterable by ward / sex / age / day */
++  let DT = null;
++  const dayLabel = k => `${k.slice(6)}/${k.slice(4, 6)}`;
++  function detailHTML() {
++    const { d, by } = DT, tot = d.opts.reduce((a, o) => a + o.n, 0);
++    const chips = [['all', 'Overall'], ['w', 'By ward'], ['s', 'By sex'], ['y', 'By age'], ['d', 'Trend']].map(([k, l]) => `<button class="chip ${by === k ? 'on' : ''}" data-act="apBy" data-b="${k}">${l}</button>`).join('');
++    let body;
++    if (by === 'all') { const mx = Math.max(1, ...d.opts.map(o => o.n)); body = d.opts.map(o => `<div class="mt"><div class="row between nowrap"><span>${esc(o.label)}</span><b>${tot ? (o.n * 100 / tot).toFixed(1) : 0}% <span class="mut sm">${fmt(o.n)}</span></b></div><div class="barx"><i style="width:${Math.max(2, o.n * 100 / mx)}%"></i></div></div>`).join(''); }
++    else {
++      const keys = by === 'w' ? [...new Set(d.opts.flatMap(o => Object.keys(o.w)))] : by === 's' ? ['F', 'M', 'X'] : by === 'y' ? ['youth', 'other'] : [...new Set(d.opts.flatMap(o => Object.keys(o.d)))].sort().slice(-14);
++      const get = (o, k) => by === 'w' ? o.w[k] || 0 : by === 's' ? o.s[k] || 0 : by === 'y' ? (k === 'youth' ? o.y : o.n - o.y) : o.d[k] || 0;
++      const lab = k => by === 'w' ? (D.geo.ward(k) ? D.geo.ward(k).name : 'Non-members') : by === 's' ? { F: 'Women', M: 'Men', X: 'Not members' }[k] : by === 'y' ? (k === 'youth' ? 'Youth (≤35)' : 'Others') : dayLabel(k);
++      body = `<div class="tw"><table><thead><tr><th></th>${d.opts.map(o => `<th>${esc(o.label)}</th>`).join('')}</tr></thead><tbody>${keys.map(k => { const t = d.opts.reduce((a, o) => a + get(o, k), 0), mx = Math.max(...d.opts.map(o => get(o, k))); return `<tr><td>${esc(lab(k))} <span class="mut sm">${fmt(t)}</span></td>${d.opts.map(o => { const n = get(o, k); return `<td ${n && n === mx ? 'style="font-weight:800;color:var(--g)"' : ''}>${fmt(n)} <span class="mut sm">${t ? Math.round(n * 100 / t) : 0}%</span></td>`; }).join('')}</tr>`; }).join('') || '<tr><td class="mut">No data yet.</td></tr>'}</tbody></table></div>`;
++    }
++    return `<h3>${esc(d.title)}</h3><p class="mut sm">${fmt(tot)} votes. Trend counts each person on the day of their latest vote.</p><div class="chips mb">${chips}</div>${body}`;
++  }
++  run('apView', async el => { DT = { d: await D.backend.pollDetail(el.dataset.pid), by: 'all' }; D.modal(detailHTML()); });
++  D.act('apBy', el => { DT.by = el.dataset.b; D.modal(detailHTML()); });
++
++  /* ---------------- big screen (staff signs in on the display; obeys blackout and the big-screen switch) ---------------- */
++  const TV = { b: null, i: 0, err: '' };
++  let tvT = null, tvN = 0;
++  function tvHTML() {
++    const hd = `<div class="hd">${D.logoImg('logo')}<b>SKIZA <span style="color:var(--g)">${esc(D.geo.scopeName().replace(/ (Constituency|County)$/i, '').toUpperCase())}</span> · OPINION POLLS</b></div>`;
++    const msg = (t, extra) => `<div class="tv">${hd}<div class="c" style="font-size:2.4vw;align-self:center">${t}${extra || ''}</div></div>`;
++    if (!D.can('polls')) return msg('Sign in as party staff to show live poll results.', '<div class="mt"><button class="btn pri big" data-act="tvSign">Sign in with Google</button></div>');
++    if (TV.err) return msg('Could not load polls. ' + esc(TV.err));
++    if (!TV.b) return msg('Connecting…');
++    if (TV.b.hidden === 'blackout') return msg('Opinion poll results are in the legal blackout around election days.');
++    if (TV.b.hidden === 'off') return msg('The big screen is paused by HQ.');
++    const rows = TV.b.rows; if (!rows.length) return msg('No polls are running.');
++    const r = rows[TV.i % rows.length], mx = Math.max(1, ...r.opts.map(o => o.n)), top = [...r.opts].sort((a, b) => b.n - a.n);
++    return `<div class="tv">${hd}<div class="grid3" style="grid-template-columns:2fr 1fr"><div class="card"><div class="mut" style="font-size:1.4vw">${r.posLabel ? esc(r.posLabel) + ' · ' + esc(r.areaName) : 'Issue poll'} · ${r.aud === 'public' ? 'open to everyone' : 'members'}</div><div style="font-size:2.8vw;font-weight:800;margin:.4vw 0 1vw">${esc(r.title)}</div>
++      ${top.map(o => `<div style="margin:.8vw 0"><div class="row between nowrap" style="font-size:2vw"><span>${esc(o.label)}</span><b>${o.pct}% <span class="mut" style="font-size:1.4vw">${fmt(o.n)}</span></b></div><div class="barx"><i style="width:${Math.max(1, o.n * 100 / mx)}%"></i></div></div>`).join('')}
++      <div class="mut" style="font-size:1.4vw;margin-top:1vw">${fmt(r.n)} votes · self-selected sample, not scientific</div></div>
++      <div class="card"><div class="mut" style="font-size:1.4vw">All polls</div>${rows.map((x, i) => `<div class="rank" style="${i === TV.i % rows.length ? 'color:var(--g)' : ''}"><span class="n">${i + 1}</span><span>${esc(x.title)}</span><b>${fmt(x.n)}</b></div>`).join('')}</div></div></div>`;
++  }
++  const tvPaint = () => { const m = $('#main'); if (m && D.curPath === '/tv/polls') m.innerHTML = tvHTML(); };
++  async function tvFetch() { try { TV.b = await D.backend.pollBoard(true); TV.err = ''; } catch (e) { TV.err = e.message || 'error'; D.errRef(e, 'tv-polls'); } tvPaint(); }
++  D.view('/tv/polls', {
++    bare: true, render: () => tvHTML(),
++    mount() { clearInterval(tvT); tvN = 0; if (D.can('polls')) tvFetch(); tvT = setInterval(() => { if (D.curPath !== '/tv/polls') return clearInterval(tvT); tvN++; TV.i++; if (D.can('polls') && tvN % 3 === 0) tvFetch(); else tvPaint(); }, 10000); }
++  });
++  D.act('tvSign', async () => { try { await D.backend.signInGoogle(); D.render(); } catch (e) { fail(e, 'tv-sign'); } });
++})();
+diff --git a/web/public/js/ui-public.js b/web/public/js/ui-public.js
+index b51dbff..8565abb 100644
+--- a/web/public/js/ui-public.js
++++ b/web/public/js/ui-public.js
+@@ -32,12 +32,13 @@
+         <p class="lead">Your voice. Your ward. Your party. Join the movement, shape who carries our flag, and be counted. It takes one minute.</p>
+         <div class="row"><a class="btn pri big" href="#/join">${me ? 'My profile' : '✊ Join the movement'}</a><a class="btn big" href="#/leaders">🏆 Leaderboard</a></div>
+         <p class="mut mt sm">${esc(P.REWARDS_COPY.short)}</p></section>
+-        ${D.flagBanner()}<div id="v">${landBody(D._s)}</div><div id="wall"></div>
++        ${D.flagBanner()}<div id="polls"></div><div id="v">${landBody(D._s)}</div><div id="wall"></div>
+         <h2>How it works</h2><div class="g3">
+         ${[['Sign in with Google', 'One tap. No password to remember.'], ['Confirm who you are', 'Enter your ID number and date of birth. If the party already registered you, we link it. If not, a short form finishes it.'], ['Earn points, climb ranks', 'Invite friends, check in daily, take part. Top members who make a real difference will be rewarded by the party.']].map(([t, d], i) => `<div class="card step"><b class="num">${i + 1}</b><div><b>${t}</b><div class="mut">${d}</div></div></div>`).join('')}</div>
+         <div class="card note g mt2"><b>Rewards.</b> ${esc(P.REWARDS_COPY.long)}</div>`;
+     },
+     mount(main) {
++      if (D.pollsMount) D.pollsMount(D.$('#polls', main), false);
+       D.wallMount(D.$('#wall', main));
+       D.backend.stats(D.state.filters).then(s => { D._s = s; const v = D.$('#v', main); if (v) { v.innerHTML = landBody(s); D.animate(v); } }).catch(e => { const v = D.$('#v', main); if (v) v.innerHTML = `<div class="card note r mt">Could not load numbers (Ref ${D.errRef(e)}). Pull to refresh.</div>`; });
+     }
+diff --git a/web/public/js/ui-shell.js b/web/public/js/ui-shell.js
+index 09a2728..249c08a 100644
+--- a/web/public/js/ui-shell.js
++++ b/web/public/js/ui-shell.js
+@@ -26,7 +26,7 @@
+   D.act('fClear', () => { D.state.filters = { countyCode: '', constCode: '', ward: '', village: '', from: '', to: '' }; D.store.set('filters', D.state.filters); D.render(); });
+ 
+   function navItems() {
+-    const a = [['/', '🏠', 'Home'], [D.backend.hasMe && D.backend.hasMe() ? '/me' : '/join', D.backend.hasMe && D.backend.hasMe() ? '⭐' : '✊', D.role() === 'member' ? 'Me' : 'Join'], ['/aspirants', '🎤', 'Aspirants'], ['/leaders', '🏆', 'Leaders']];
++    const a = [['/', '🏠', 'Home'], [D.backend.hasMe && D.backend.hasMe() ? '/me' : '/join', D.backend.hasMe && D.backend.hasMe() ? '⭐' : '✊', D.role() === 'member' ? 'Me' : 'Join'], ['/aspirants', '🎤', 'Aspirants'], ['/polls', '📊', 'Polls'], ['/leaders', '🏆', 'Leaders']];
+     if (D.isAdmin()) a.push(['/admin', '📊', 'Admin']);
+     return a;
+   }
+diff --git a/web/public/js/ui-tools.js b/web/public/js/ui-tools.js
+index 2ba0270..c8b78f5 100644
+--- a/web/public/js/ui-tools.js
++++ b/web/public/js/ui-tools.js
+@@ -59,15 +59,14 @@
+   D.act('tplCsv', () => D.download('dcp-members-template.csv', D.csv([FIELDS.map(f => f[1]), ['30000123', 'KAMAU', 'JANE WANJIRU', '14/05/1990', 'F', D.todayISO(), 'Hells Gate', '', '', '0712345678', 'N']])));
+ 
+   /* ---------------- Root console ---------------- */
+-  const KILL = [['selfRegister', 'Self sign-up'], ['adminRegister', 'Admin registration'], ['import', 'Excel import'], ['signIn', 'Member sign-in'], ['referrals', 'Referral points'], ['points', 'All points'], ['publicStats', 'Public live numbers'], ['bigScreen', 'Big screen'], ['export', 'Data export'], ['uploads', 'Uploads'], ['aspirants', 'Public aspirant pages'], ['aspirantEdit', 'Agent editing, posting and replying (campaign silence)'], ['voices', 'New member messages (voices)'], ['updates', 'Campaign updates, events and RSVP']];
+-  const SOON = ['polls', 'voting', 'results', 'resultsPublic'];
++  const KILL = [['selfRegister', 'Self sign-up'], ['adminRegister', 'Admin registration'], ['import', 'Excel import'], ['signIn', 'Member sign-in'], ['referrals', 'Referral points'], ['points', 'All points'], ['publicStats', 'Public live numbers'], ['bigScreen', 'Big screen'], ['export', 'Data export'], ['uploads', 'Uploads'], ['aspirants', 'Public aspirant pages'], ['aspirantEdit', 'Agent editing, posting and replying (campaign silence)'], ['voices', 'New member messages (voices)'], ['updates', 'Campaign updates, events and RSVP'], ['polls', 'Opinion polls (whole module)'], ['voting', 'Poll voting'], ['results', 'Poll results shown to members'], ['resultsPublic', 'Poll results on public polls']];
+   const sw = (a, on, extra) => `<span class="sw ${on ? 'on' : ''}"><input type="checkbox" ${on ? '' : ''} ${a} ${extra || ''}><i></i></span>`;
+   function rootHTML() {
+     const f = D.state.flags, k = f.kill;
+     return `<div class="card ${f.lockdown ? '' : 'glow'}"><div class="row between"><div><h3>🛑 Lockdown</h3><div class="mut sm">Freezes everything except root. Nothing is deleted. Switch off to resume.</div></div><span class="sw"><input type="checkbox" data-change="setFlag" data-k="lockdown" ${f.lockdown ? 'checked' : ''}><i></i></span></div>
+       <div class="row between mt"><div><h3>Read-only</h3><div class="mut sm">Everyone can read, nobody can write.</div></div><span class="sw"><input type="checkbox" data-change="setFlag" data-k="readOnly" ${f.readOnly ? 'checked' : ''}><i></i></span></div></div>
+-      <h2>Kill switches <span class="mut sm">(red = switched off)</span></h2><div class="card">${KILL.map(([x, l]) => `<div class="row between nowrap rank" style="grid-template-columns:1fr auto"><span>${l}</span><span class="sw"><input type="checkbox" data-change="setKill" data-k="${x}" ${k[x] ? 'checked' : ''}><i></i></span></div>`).join('')}<p class="mut sm mt">Later modules (polls, voting, results) get their own switches: ${SOON.join(', ')}.</p></div>
+-      <h2>Dates, campaign flag and target</h2><div class="card"><div class="g3"><div><label class="f" style="margin-top:0">Nomination date</label><input type="date" id="r_nom" value="${f.nominationDate}"></div><div><label class="f" style="margin-top:0">Election date</label><input type="date" id="r_el" value="${f.electionDate}"></div><div><label class="f" style="margin-top:0">Membership target</label><input type="number" id="r_tgt" value="${f.target}"></div></div>
++      <h2>Kill switches <span class="mut sm">(red = switched off)</span></h2><div class="card">${KILL.map(([x, l]) => `<div class="row between nowrap rank" style="grid-template-columns:1fr auto"><span>${l}</span><span class="sw"><input type="checkbox" data-change="setKill" data-k="${x}" ${k[x] ? 'checked' : ''}><i></i></span></div>`).join('')}<p class="mut sm mt">Each poll also has its own Pause button in Admin → Polls.</p></div>
++      <h2>Dates, campaign flag and target</h2><div class="card"><div class="g4"><div><label class="f" style="margin-top:0">Poll blackout days</label><input type="number" id="r_bo" min="0" max="14" value="${f.pollBlackoutDays == null ? 5 : f.pollBlackoutDays}"></div><div><label class="f" style="margin-top:0">Nomination date</label><input type="date" id="r_nom" value="${f.nominationDate}"></div><div><label class="f" style="margin-top:0">Election date</label><input type="date" id="r_el" value="${f.electionDate}"></div><div><label class="f" style="margin-top:0">Membership target</label><input type="number" id="r_tgt" value="${f.target}"></div></div>
+       <div class="row between mt"><div><b>isNomCampaign</b><div class="mut sm">Opens nomination opinion polls when on, closes them when off.</div></div><span class="sw on"><input type="checkbox" data-change="setFlag" data-k="isNomCampaign" ${f.isNomCampaign ? 'checked' : ''}><i></i></span></div><button class="btn pri mt" data-act="saveDates">Save dates & target</button></div>
+       <h2>Scope</h2><div class="card"><p class="mut">Current: <b>${esc(D.geo.scopeName())}</b>. Switching reloads with every ward of the wider area. No code change.</p><div class="row"><button class="btn ${D.config.scope.level === 'constituency' ? 'pri' : ''}" data-act="scope" data-l="constituency">Naivasha</button><button class="btn ${D.config.scope.level === 'county' ? 'pri' : ''}" data-act="scope" data-l="county">Nakuru County</button></div></div>
+       <h2>Team</h2><div class="card row between"><span class="mut">Special admins, aspirant agents and party agents.</span><a class="btn" href="#/admin/team">Manage team →</a></div>
+@@ -81,7 +80,7 @@
+   const guard = fn => async (...a) => { try { await fn(...a); } catch (e) { D.toast((e.message || 'Failed') + ' (Ref ' + D.errRef(e) + ')', true); repaint(); } };
+   D.act('setFlag', guard(async el => { await D.backend.setFlags({ [el.dataset.k]: el.checked }); D.toast('Saved'); repaint(); }));
+   D.act('setKill', guard(async el => { await D.backend.setFlags({ kill: { [el.dataset.k]: el.checked } }); D.toast(el.checked ? 'Feature switched OFF' : 'Feature back ON'); repaint(); }));
+-  D.act('saveDates', guard(async () => { await D.backend.setFlags({ nominationDate: $('#r_nom').value, electionDate: $('#r_el').value, target: +$('#r_tgt').value || 0 }); D.toast('Saved'); repaint(); }));
++  D.act('saveDates', guard(async () => { await D.backend.setFlags({ nominationDate: $('#r_nom').value, electionDate: $('#r_el').value, target: +$('#r_tgt').value || 0, pollBlackoutDays: +$('#r_bo').value }); D.toast('Saved'); repaint(); }));
+   D.act('scope', guard(async el => D.backend.setScope(el.dataset.l)));
+   D.act('addVil', guard(async () => { await D.backend.addVillage($('#v_w').value, $('#v_n').value); D.toast('Village added'); repaint(); }));
+   D.act('pickLogo', () => $('#logo').click());
+@@ -118,8 +117,8 @@
+   D.view('/admin/next', {
+     render() {
+       const g = D.needAdmin(); if (g) return g;
+-      const m = [['Opinion polls', 'Candidates required. Results hidden until you vote. Opens and closes with isNomCampaign. Auto-blackout around election days.'], ['Party primaries results', 'Party agents key results per polling station with a photo of the form; roll up station → ward → constituency → live on the big screen.'], ['Opponents & IEBC register', 'Load IEBC registered voter counts and opponent data to track August properly.'], ['Delivery tracker', 'After the election: manifesto promises, status, evidence, citizen feedback.']];
+-      return `<h2 style="margin-top:16px">Coming next</h2>${D.adminNav()}<div class="grid">${m.map(([t, d], i) => `<div class="card"><span class="pill info">Phase ${i < 1 ? 2 : 3}</span><h3 class="mt">${t}</h3><p class="mut">${d}</p></div>`).join('')}</div><p class="mut mt">Full specification is in docs/CONTRACT.md.</p>`;
++      const m = [['Party primaries results', 'Party agents key results per polling station with a photo of the form; roll up station → ward → constituency → live on the big screen.'], ['Opponents & IEBC register', 'Load IEBC registered voter counts and opponent data to track August properly.'], ['Delivery tracker', 'After the election: manifesto promises, status, evidence, citizen feedback.']];
++      return `<h2 style="margin-top:16px">Coming next</h2>${D.adminNav()}<div class="grid">${m.map(([t, d], i) => `<div class="card"><span class="pill info">Phase 3</span><h3 class="mt">${t}</h3><p class="mut">${d}</p></div>`).join('')}</div><p class="mut mt">Full specification is in docs/CONTRACT.md.</p>`;
+     }
+   });
+ })();
+diff --git a/web/public/sw.js b/web/public/sw.js
+index 8e355c5..b39be5f 100644
+--- a/web/public/sw.js
++++ b/web/public/sw.js
+@@ -1,9 +1,9 @@
+ /* Offline-first shell. Static files: serve from cache instantly, refresh in the background (works on dead or very slow links).
+  * Firebase SDK (versioned, immutable) is cached too so a cold start offline still boots. /api/ is never touched. */
+-const V = 'dcp-shell-v4', SDK = 'https://www.gstatic.com/firebasejs/11.0.2/';
++const V = 'dcp-shell-v5', SDK = 'https://www.gstatic.com/firebasejs/11.0.2/';
+ const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'css/app.css', 'assets/brand/dcp-logo.png',
+-  'js/shared/validate.js', 'js/shared/geo.js', 'js/shared/geo-nakuru.js', 'js/shared/points.js', 'js/shared/aspirant.js', 'js/config.js', 'js/core.js', 'js/outbox.js', 'js/xlsx-lite.js',
+-  'js/adapters/local.js', 'js/adapters/firebase.js', 'js/ui-shell.js', 'js/pwa.js', 'js/ui-public.js', 'js/ui-admin.js', 'js/ui-tools.js', 'js/ui-aspirants.js', 'js/ui-voices.js', 'js/app.js'];
++  'js/shared/validate.js', 'js/shared/geo.js', 'js/shared/geo-nakuru.js', 'js/shared/points.js', 'js/shared/aspirant.js', 'js/shared/poll.js', 'js/config.js', 'js/core.js', 'js/outbox.js', 'js/xlsx-lite.js',
++  'js/adapters/local.js', 'js/adapters/firebase.js', 'js/ui-shell.js', 'js/pwa.js', 'js/ui-public.js', 'js/ui-admin.js', 'js/ui-tools.js', 'js/ui-aspirants.js', 'js/ui-voices.js', 'js/ui-polls.js', 'js/app.js'];
+ const SDK_ENTRIES = ['firebase-app.js', 'firebase-auth.js', 'firebase-database.js'].map(f => SDK + f);
+ 
+ async function crawl(c, url, seen, depth) {      // cache an SDK module and the modules it imports (best effort)

@@ -40,13 +40,13 @@
 
   /* capabilities by role (UI gating only: the server enforces the same matrix) */
   const CAPS = {
-    root: ['dash', 'register', 'import', 'members', 'export', 'flags', 'admins', 'logs', 'brand', 'scope', 'sim', 'quarantine', 'village', 'aspirants', 'polls'],
-    special: ['dash', 'register', 'import', 'members', 'admins', 'village', 'aspirants', 'polls'],
-    candidate: ['dash', 'aspirants'], agent: ['dash'], member: [], visitor: []
+    root: ['results', 'dash', 'register', 'import', 'members', 'export', 'flags', 'admins', 'logs', 'brand', 'scope', 'sim', 'quarantine', 'village', 'aspirants', 'polls'],
+    special: ['results', 'dash', 'register', 'import', 'members', 'admins', 'village', 'aspirants', 'polls'],
+    candidate: ['dash', 'aspirants'], agent: ['dash'], pagent: ['results'], tally: ['results'], member: [], visitor: []
   };
   D.role = () => (D.state.session ? D.state.session.role : 'visitor');
   D.can = c => (CAPS[D.role()] || []).includes(c);
-  D.isAdmin = () => ['root', 'special', 'candidate', 'agent'].includes(D.role());
+  D.isAdmin = () => ['root', 'special', 'candidate', 'agent', 'pagent', 'tally'].includes(D.role());
 
   /* actions: <button data-act="name" data-x="..."> */
   D.actions = {};

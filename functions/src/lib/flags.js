@@ -6,7 +6,7 @@ const { E } = require('./errors');
 
 const FLAG_TTL_MS = 20000;
 const DEFAULTS = {
-  v: 1, lockdown: false, readOnly: false,
+  v: 1, lockdown: false, readOnly: false, resultsPublicOn: false,   // public/partner-less results stay hidden until root turns this on (fail closed)
   kill: { selfRegister: false, adminRegister: false, import: false, signIn: false, referrals: false, points: false,
     publicStats: false, bigScreen: false, polls: false, voting: false, results: false, resultsPublic: false, uploads: false, export: false, aspirants: false, aspirantEdit: false, voices: false, updates: false },
   isNomCampaign: false, nominationDate: '2027-05-08', electionDate: '2027-08-10',

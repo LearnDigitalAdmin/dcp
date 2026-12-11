@@ -1,7 +1,7 @@
 'use strict';
 const admin = require('firebase-admin');
 const { AppError, E } = require('./errors');
-const ADMIN_ROLES = ['root', 'special', 'candidate', 'agent'];
+const ADMIN_ROLES = ['root', 'special', 'candidate', 'agent', 'pagent', 'tally'];
 
 /** Roles come ONLY from custom claims set by the server (claimInvite / bootstrap). Anyone else is a plain member. */
 async function authenticate(req, { required = true, strict = false } = {}) {

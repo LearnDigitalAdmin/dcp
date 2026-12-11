@@ -23,13 +23,14 @@ function docRef(c, id) {
 }
 function query(c, filters = [], n = Infinity, sort = null, after = null) {
   return {
-    where: (f, op, v) => { if (op !== '==') throw new Error('only =='); return query(c, filters.concat([[f, v]]), n, sort, after); },
+    where: (f, op, v) => { if (!['==', '>', '<='].includes(op)) throw new Error('only ==, >, <='); return query(c, filters.concat([[f, v, op]]), n, sort, after); },
     orderBy: (f, dir) => query(c, filters, n, typeof f === 'string' ? [f, dir === 'desc' ? -1 : 1] : sort, after),
     startAfter: v => query(c, filters, n, sort, v),
     limit: k => query(c, filters, k, sort, after),
     get: async () => {
-      let keys = [...fs.keys()].filter(k => k.startsWith(c + '/') && filters.every(([f, v]) => fs.get(k)[f] === v));
-      if (sort) { const [f, d] = sort, val = k => fs.get(k)[f]; keys.sort((x, y) => (val(x) > val(y) ? d : val(x) < val(y) ? -d : 0)); if (after != null) keys = keys.filter(k => (val(k) - after) * d > 0); }
+      const gv = (k, f) => (f === '__name__' ? k.slice(c.length + 1) : f.split('.').reduce((o, x) => (o == null ? o : o[x]), fs.get(k)));
+      let keys = [...fs.keys()].filter(k => k.startsWith(c + '/') && filters.every(([f, v, op]) => (op === '>' ? gv(k, f) > v : op === '<=' ? gv(k, f) <= v : gv(k, f) === v)));
+      if (sort) { const [f, d] = sort, val = k => gv(k, f); keys.sort((x, y) => (val(x) > val(y) ? d : val(x) < val(y) ? -d : 0)); if (after != null) keys = keys.filter(k => (val(k) - after) * d > 0); }
       const docs = keys.slice(0, n).map(k => snap(docRef(c, k.slice(c.length + 1))));
       return { docs, size: docs.length };
     }

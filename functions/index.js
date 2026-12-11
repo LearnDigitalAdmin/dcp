@@ -9,7 +9,7 @@ const admin = require('firebase-admin');
 const { setGlobalOptions } = require('firebase-functions/v2');
 const { onRequest } = require('firebase-functions/v2/https');
 
-admin.initializeApp({ databaseURL: process.env.RTDB_URL });
+admin.initializeApp({ databaseURL: process.env.RTDB_URL, storageBucket: process.env.STORAGE_BUCKET });
 const REGION = process.env.FUNCTIONS_REGION || 'us-central1';
 setGlobalOptions({ region: REGION, maxInstances: 20 });
 

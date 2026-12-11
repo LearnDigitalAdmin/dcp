@@ -6,7 +6,7 @@ const { merge, publicSubset, DEFAULTS, invalidate } = require('../lib/flags');
 const { E } = require('../lib/errors');
 const { audit } = require('../lib/audit');
 
-const BOOL = ['lockdown', 'readOnly', 'isNomCampaign', 'liveBoost', 'requirePhoneLast4'];
+const BOOL = ['lockdown', 'readOnly', 'resultsPublicOn', 'isNomCampaign', 'liveBoost', 'requirePhoneLast4'];
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 async function setFlags(ctx, body) {

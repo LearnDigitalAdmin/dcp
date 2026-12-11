@@ -1,0 +1,1908 @@
+diff --git a/DEPLOY-RESULTS.md b/DEPLOY-RESULTS.md
+new file mode 100644
+index 0000000..c69effc
+--- /dev/null
++++ b/DEPLOY-RESULTS.md
+@@ -0,0 +1,20 @@
++# Deploy: results streaming
++
++```bash
++git checkout -b results-streaming && git apply dcp-results.patch      # or unzip dcp-results-files.zip over the repo
++node scripts/sync-shared.js
++(cd functions && node --test test/*.test.js)                            # 49 tests, must pass
++
++# 1. Photo bucket (free tier needs a US region). Put its name in functions/.env as STORAGE_BUCKET=
++gcloud storage buckets create gs://YOUR-PROJECT-forms --location=us-central1 --uniform-bucket-level-access --public-access-prevention
++# optional evidence lock (irreversible once locked): gcloud storage buckets update gs://YOUR-PROJECT-forms --retention-period=400d
++
++# 2. Rules + function + hosting
++firebase deploy --only database,firestore:rules,storage,functions:api,hosting
++
++# 3. In the app (root): Results > Control room
++#    create election -> load roster -> add agents/tally officers -> Open -> Public results ON when ready.
++#    Existing production flags: resultsPublicOn defaults to false (hidden).
++# Big screen: https://YOUR-DOMAIN/#/tv/results?e=p27ke
++```
++Roster from an IEBC extract: `node scripts/import-stations.js extract.csv 168 > roster-168.csv`, paste into the roster box.
+diff --git a/database.rules.json b/database.rules.json
+index 339d3d5..827f9ce 100644
+--- a/database.rules.json
++++ b/database.rules.json
+@@ -2,16 +2,21 @@
+   "rules": {
+     ".read": false,
+     ".write": false,
+-
+     "live": {
+       ".read": true,
+-      "leaders": { ".read": true },
+-      "stats": { ".read": true },
+-      "feed": { ".read": true },
+-      "results": { ".read": true }
++      "leaders": {
++        ".read": true
++      },
++      "stats": {
++        ".read": true
++      },
++      "feed": {
++        ".read": true
++      }
++    },
++    "public": {
++      ".read": true
+     },
+-    "public": { ".read": true },
+-
+     "users": {
+       "$uid": {
+         ".read": "auth != null && auth.uid === $uid"
+@@ -23,24 +28,41 @@
+         ".indexOn": ".key"
+       }
+     },
+-
+     "adm": {
+       ".read": "auth != null && (auth.token.role === 'root' || auth.token.role === 'special')"
+     },
+     "ops": {
+-      "flags": { ".read": "auth != null && auth.token.role === 'root'" }
++      "flags": {
++        ".read": "auth != null && auth.token.role === 'root'"
++      }
+     },
+-
+     "lb": {
+       "m": {
+-        "all": { ".indexOn": ".value" },
+-        "w": { "$ward": { ".indexOn": ".value" } },
+-        "v": { "$village": { ".indexOn": ".value" } }
++        "all": {
++          ".indexOn": ".value"
++        },
++        "w": {
++          "$ward": {
++            ".indexOn": ".value"
++          }
++        },
++        "v": {
++          "$village": {
++            ".indexOn": ".value"
++          }
++        }
+       },
+-      "r": { "all": { ".indexOn": ".value" } },
+-      "g": { "all": { ".indexOn": ".value" } }
++      "r": {
++        "all": {
++          ".indexOn": ".value"
++        }
++      },
++      "g": {
++        "all": {
++          ".indexOn": ".value"
++        }
++      }
+     },
+-
+     "aspIdx": {},
+     "poll": {},
+     "pv": {},
+@@ -54,6 +76,21 @@
+     "refs": {},
+     "pend": {},
+     "cap": {},
+-    "rl": {}
++    "rl": {},
++    "res": {
++      ".read": "auth != null && (auth.token.role === 'root' || auth.token.role === 'special' || auth.token.role === 'tally')",
++      "$e": {
++        "d": {
++          "$r": {
++            "s": {
++              ".indexOn": [
++                "w"
++              ]
++            }
++          }
++        }
++      }
++    },
++    "pk": {}
+   }
+ }
+diff --git a/docs/RESULTS.md b/docs/RESULTS.md
+new file mode 100644
+index 0000000..0b5fa56
+--- /dev/null
++++ b/docs/RESULTS.md
+@@ -0,0 +1,57 @@
++# Results streaming (phase 3): design, API, security
++
++Two election types live side by side and never mix: **primary** (`p…` ids, only our own aspirants, denominators = party members on the roster) and **general** (`g…` ids, our candidates plus opponents, denominators = IEBC registered voters). The type is in the election id, every RTDB path, every ledger entry and every API payload.
++
++## Roles
++| role | does | cannot |
++|---|---|---|
++| `pagent` party agent | keys results for its assigned station(s) | see other stations, key anything else |
++| `tally` tally officer | keys ward / constituency totals for assigned scopes | key stations |
++| `special` | creates agents, loads rosters, views everything | key numbers, freeze, exclude |
++| `root` | open/close/seal, freeze/unfreeze (+deduct/restore), exclude/restore/reopen/hold, verify, partner keys, switches | **edit any number (no route exists)**, key numbers |
++
++## Centres, streams and agents (D-day model)
++* The roster lists polling **centres** (`centre_id, name, ward, registered, streams?`). `streams` is optional: set it when the number of streams is known so n/N progress is exact; leave blank when unknown (counts as 1 and agents may claim any stream label).
++* Root/special post one or several party agents to a centre without knowing the streams. Root can cap agents per centre (`/root/results/limits`) and streams per agent (default 5).
++* On D-day each agent first does **Set my station**: claims the stream(s) they cover, e.g. `05` (`/results/claim`). A stream has one owner; a claimed stream can be released only while nothing is sealed for it (agent, or staff via `/admin/results/claim`). Freezing an agent frees their unsealed claims automatically.
++* The unit of a result is the stream (`centre_sn`). The agent keys that stream's registered voters from the form (it must not exceed the centre total) plus cast, rejected and candidates; all roll-ups use those keyed registered numbers, so percentages against registered stay exact.
++
++## Flow
++1. Root creates a draft election (races, candidates, covered constituencies); special/root load the roster per constituency (`station,name,ward,registered`). Root **opens** it (roster + candidates lock forever; hash chain starts).
++2. Agent photographs the signed form (`/results/photo`, JPEG <=600 KB, stored content-addressed, never overwritten), keys total cast, rejected and each candidate (`/results/stage`), then **blindly re-enters** (`/results/confirm`). The server signs a stateless token of entry 1; entry 2 must hash-match it, wait >= 8 s, and arrive within 20 min. Three mismatches lock the unit for HQ.
++3. A matching confirm runs ONE Firestore transaction: slot must be empty, election open, ledger entry created (create-only), chain head advanced. Afterwards RTDB roll-ups get exact increments: station -> ward -> constituency -> county -> national (up to the race level), plus status, flags, head and a 20-item ticker.
++4. Tally officers key their totals the same way. Roll-up vs tally difference is computed live (`diff`, `partial` while stations are still reporting).
++
++Validation (same code in browser and server): whole numbers only; cast <= registered; candidate votes + rejected <= cast. Flags (not blocks): `UNBAL` unaccounted ballots, `EMPTY`, `TURNOUT95`, `DOM98`.
++
++Percentages per candidate: `ofValid`, `ofCast`, `ofReg` (registered at reporting stations) and `ofRegAll` (all registered in scope). Fractions with 4 decimals.
++
++## Tamper resistance
++* Firestore and Storage rules deny all clients; RTDB `res/*` is read-only for staff; only the API (Admin SDK) writes.
++* A sealed slot can never be overwritten: `create()` on a unique ledger id and slot state checks inside the transaction. A retried identical confirm is idempotent.
++* Ledger: `hash = sha256(prevHash | canonical(core))`, `sig = HMAC(serverKey, hash)` (key derived from `ID_PEPPER`, nothing new to manage). Public ledger exposes `hash/prev/core` (agents appear as 12-char pseudonyms) so any partner can re-verify and keep their own copy; only the server can produce valid `sig`s.
++* Control actions are ledger entries too (exclude, restore, reopen, hold, release, close, seal). Exclusion adjusts roll-ups by the exact negative delta; the original values stay on the ledger. Reopen is only possible after exclusion and creates version n+1; v1 stays forever.
++* `verify` re-walks the chain (links, hashes, signatures, head), rebuilds every roll-up from the ledger and diffs it with RTDB; `repair` rewrites only derived roll-ups, never the ledger.
++* `seal` records the final head hash; nothing (not even root) can append afterwards.
++* Honest limit: someone with project-owner IAM can bypass any app logic. Mitigation: the chain/HMAC make silent edits detectable, and partners holding their own ledger copy expose rewrites. Publish the head hash periodically.
++* Abuse: strict token revocation checks, per-user rate limits, size caps, IDs validated with allow-lists, freeze revokes refresh tokens and is checked fresh on every call.
++
++## Read-only API (for big screens and other platforms)
++All `GET`, CORS `*`, edge-cached 3 s, hidden until root sets `resultsPublicOn` (fail closed). Partner keys (header `X-Partner-Key`, 120 req/min) can read while public is off; staff signed in can too.
++* `/api/public/results/index` elections
++* `/api/public/results/meta?e=` races, candidates, type
++* `/api/public/results/head?e=` `{seq, hash}`: poll this cheaply, fetch more only when `seq` changed
++* `/api/public/results/live?e=&r=` nodes by level (`w`,`c`,`k`,`n`) with stats, tally + diff, ticker
++* `/api/public/results/stations?e=&r=&w=` station lines for a ward
++* `/api/public/results/ledger?e=&after=&limit=` hash chain; verify with `sha256(prev + "|" + canonicalJSON(c))` (sorted keys, JSON.stringify values)
++
++Big screen: `#/tv/results?e=<election>[&r=<race>]` (rotates races every 15 s if no `r`). Signed-in staff screens refresh the instant a result seals (RTDB head listener); anonymous screens poll the cached API every 4 s.
++
++## Free-tier budget (Naivasha, ~300 stations x 3 races)
++~3 Firestore writes + 2 reads per sealed result (about 2,700 writes total), RTDB is bandwidth-only, public reads are absorbed by the 3 s edge cache (one function call per URL per 3 s). Photos: ~600 KB x ~900 = 0.5 GB: use a US free-tier bucket.
++
++## Decisions to confirm
++1. "Trigger deductions for frozen": implemented as excluding the frozen agent's sealed numbers from all totals (reversible with restore). If you meant points/payment deductions, say so.
++2. Root/special cannot key numbers (separation of duty), a change from the earlier contract line.
++3. Roles are new (`pagent`, `tally`) instead of the `pa` claim on `agent`.
++4. Station-level lists are public when public results are on; say if you want ward-level only.
+diff --git a/functions/.env.example b/functions/.env.example
+index 52f03b3..571ff7c 100644
+--- a/functions/.env.example
++++ b/functions/.env.example
+@@ -3,3 +3,6 @@ RTDB_URL=https://YOUR-PROJECT-default-rtdb.europe-west1.firebasedatabase.app
+ FUNCTIONS_REGION=us-central1
+ # Set to true ONLY after Cloudflare is in front and sends the X-Edge-Key header (see cloudflare/README.md)
+ EDGE_REQUIRED=false
++
++# Cloud Storage bucket for result-form photos (use a bucket in a free-tier US region, e.g. us-central1)
++STORAGE_BUCKET=
+diff --git a/functions/index.js b/functions/index.js
+index 4c66eab..2283955 100644
+--- a/functions/index.js
++++ b/functions/index.js
+@@ -9,7 +9,7 @@ const admin = require('firebase-admin');
+ const { setGlobalOptions } = require('firebase-functions/v2');
+ const { onRequest } = require('firebase-functions/v2/https');
+ 
+-admin.initializeApp({ databaseURL: process.env.RTDB_URL });
++admin.initializeApp({ databaseURL: process.env.RTDB_URL, storageBucket: process.env.STORAGE_BUCKET });
+ const REGION = process.env.FUNCTIONS_REGION || 'us-central1';
+ setGlobalOptions({ region: REGION, maxInstances: 20 });
+ 
+diff --git a/functions/src/handlers/admin.js b/functions/src/handlers/admin.js
+index a9bf930..1803d9d 100644
+--- a/functions/src/handlers/admin.js
++++ b/functions/src/handlers/admin.js
+@@ -10,7 +10,8 @@ const V = require('../shared/validate');
+ const aspirants = require('./aspirants');
+ const { guard } = require('../lib/flags');
+ 
+-const ROLES_BY = { root: ['special', 'candidate', 'agent'], special: ['candidate', 'agent'] };
++const ROLES_BY = { root: ['special', 'candidate', 'agent', 'pagent', 'tally'], special: ['candidate', 'agent', 'pagent', 'tally'] };
++const RES = require('./resultsAdmin');
+ const col = () => admin.firestore().collection('invites');
+ const emailKey = e => sha256(String(e).trim().toLowerCase());
+ 
+@@ -22,11 +23,14 @@ async function addAdmin(ctx, body) {
+   if (!ROLES_BY[user.role].includes(role)) throw E.forbidden(`You cannot add ${role}`);
+   const ref = col().doc(emailKey(email));
+   if ((await ref.get()).exists) throw E.conflict('This email already has a role (edit or suspend it instead)');
++  const asg = (role === 'pagent' || role === 'tally') ? RES.cleanAssign(body) : { stn: {}, scp: [] };   // polling-station party agent / constituency tally officer
++  if (role === 'pagent') await RES.checkCaps(RES.ekOf(email), asg.stn);
+   const aid = role === 'candidate' ? String(body.aid || '') : '';
+   // check before the invite exists, so a bad aspirant id never leaves a half-made agent behind
+   if (aid && !(/^[a-f0-9]{20}$/.test(aid) && (await admin.firestore().collection('aspirants').doc(aid).get()).exists)) throw E.badRequest('Aspirant not found');
+-  const doc = { email, name: String(body.name || '').trim().slice(0, 60), role, scope: body.scope || null, status: 'active', aid: null, by: user.uid, at: admin.firestore.FieldValue.serverTimestamp() };
++  const doc = { email, name: String(body.name || '').trim().slice(0, 60), role, scope: body.scope || null, status: 'active', aid: null, ...(asg.scp.length || Object.keys(asg.stn).length ? { stn: asg.stn, scp: asg.scp } : {}), by: user.uid, at: admin.firestore.FieldValue.serverTimestamp() };
+   await ref.create(doc);
++  if (role === 'pagent' || role === 'tally') await RES.setAgentRec(email, doc.name, role, { st: 'active', stn: role === 'pagent' ? asg.stn : null, scp: role === 'tally' ? asg.scp : null });
+   if (aid) await aspirants.attach(aid, email); // many agents per aspirant, one aspirant per agent
+   await audit(ctx, 'admins.add', emailKey(email).slice(0, 12), { role, aid: aid || null });
+   return { ok: true };
+@@ -39,8 +43,10 @@ async function claim(ctx) {
+   const s = await col().doc(emailKey(user.email)).get();
+   if (!s.exists || s.data().status !== 'active') return { role: 'member' };
+   const d = s.data();
+-  const claims = { role: d.role, ...(d.pa ? { pa: 1 } : {}), ...(d.scope ? { scl: d.scope.level, scc: d.scope.code } : {}) };
++  const ek = (d.role === 'pagent' || d.role === 'tally') ? RES.ekOf(user.email) : null;
++  const claims = { role: d.role, ...(ek ? { ek } : {}), ...(d.pa ? { pa: 1 } : {}), ...(d.scope ? { scl: d.scope.level, scc: d.scope.code } : {}) };
+   await admin.auth().setCustomUserClaims(user.uid, claims);
++  if (ek) await admin.database().ref(`adm/agents/${ek}`).update({ uid: user.uid });
+   await s.ref.update({ claimedBy: user.uid, claimedAt: admin.firestore.FieldValue.serverTimestamp() });
+   await audit(ctx, 'admins.claim', emailKey(user.email).slice(0, 12), { role: d.role });
+   return { role: d.role, refresh: true }; // client must call getIdToken(true)
+@@ -76,6 +82,7 @@ async function removeAdmin(ctx, body) {
+   const d = s.data();
+   if (d.role === 'root') throw E.forbidden();
+   if (d.aid) await aspirants.detach(d.aid, ref.id);
++  if (d.role === 'pagent' || d.role === 'tally') await admin.database().ref(`adm/agents/${RES.ekOf(body.email)}`).remove();
+   if (d.claimedBy) { await admin.auth().setCustomUserClaims(d.claimedBy, {}); await admin.auth().revokeRefreshTokens(d.claimedBy); }
+   await ref.delete();
+   await audit(ctx, 'admins.remove', emailKey(body.email).slice(0, 12), { role: d.role });
+diff --git a/functions/src/handlers/results.js b/functions/src/handlers/results.js
+new file mode 100644
+index 0000000..47d1fb0
+--- /dev/null
++++ b/functions/src/handlers/results.js
+@@ -0,0 +1,245 @@
++'use strict';
++/* Results streaming: party agents (polling station) and tally officers (ward/constituency) key numbers with a blind
++ * double entry; every sealed value is immutable; roll-ups stream to RTDB; read-only public/partner endpoints. */
++const admin = require('firebase-admin');
++const { E, AppError } = require('../lib/errors');
++const { requireRole } = require('../lib/auth');
++const { guard } = require('../lib/flags');
++const { enforce, hit } = require('../lib/ratelimit');
++const { sha256 } = require('../lib/crypto');
++const { logError } = require('../lib/audit');
++const R = require('../shared/results');
++const C = require('../lib/results');
++const S = require('../lib/rstore');
++const { fs, rt, KEY } = S;
++
++const minWait = () => (process.env.RESULTS_MIN_WAIT_MS !== undefined ? +process.env.RESULTS_MIN_WAIT_MS : 8000), TOKEN_TTL_MS = 20 * 60000, PHOTO_MAX = 700 * 1024;
++const bucket = () => admin.storage().bucket();
++
++/* ---------------- shared authorisation for any entry ---------------- */
++async function authUnit(ctx, body) {
++  const { user } = ctx; requireRole(user, ['pagent', 'tally']);
++  guard(ctx.flags, { feature: 'results', mutating: true, role: user.role });
++  const e = String(body.e || ''), r = String(body.r || ''), el = await S.getElection(e);
++  const race = el.races && el.races[r]; if (!race) throw E.notFound('Race not found');
++  const u = C.normUnit(body.u); if (!u) throw E.badRequest('Bad unit');
++  if ((u.k === 's') !== (user.role === 'pagent')) throw E.forbidden('This account cannot key that entry');
++  const rec = await S.agentRec(user);
++  let reg, meta, regMax = null;
++  if (u.k === 's') {
++    const c = rec.stn && rec.stn[u.st]; if (!c) throw E.forbidden('That polling centre is not assigned to you');
++    const row = ((await S.getRoster(e, c)) || {})[u.st]; if (!row) throw E.notFound('Centre is not on the roster');
++    if (!C.stationInRace(race, { w: row.w, c })) throw E.badRequest('This race is not held at this centre');
++    const owner = (await rt().ref(`res/${e}/cl/${u.st}/${u.sn}`).once('value')).val();
++    if (owner !== user.claims.ek) throw E.forbidden('Claim this stream first (Set my station)');
++    reg = null; regMax = row.reg; meta = { st: u.st, sn: u.sn, w: row.w, cn: c, name: row.n };
++  } else {
++    if (!C.tallyAllowed(rec.scp, u)) throw E.forbidden('That scope is not assigned to you');
++    if (!C.unitInRace(race, u)) throw E.badRequest('This race does not apply to that scope');
++    reg = await S.regOfScope(e, u.lv, u.cd); meta = { lv: u.lv, cd: u.cd };
++  }
++  return { e, r, el, race, u, uk: C.unitKey(u), reg, regMax, meta };
++}
++const formOf = (a, f) => {
++  try {
++    let reg = a.reg;
++    if (a.u.k === 's') { reg = f && f.reg; if (!R.isInt(reg) || reg < 1 || reg > a.regMax) throw new R.Bad(`Registered voters in this stream must be between 1 and ${a.regMax} (see the form)`, 'BAD_REG'); }
++    const nf = R.normForm(a.race, f, reg); nf.reg = reg; return nf;
++  } catch (x) { if (x.bad) throw E.badRequest(x.message, { code: x.code }); throw x; } };
++const formHash = (a, nf) => C.sha(C.canon({ e: a.e, r: a.r, uk: a.uk, f: { cast: nf.cast, rej: nf.rej, votes: nf.votes }, reg: nf.reg }));
++const slotRef = a => fs().collection('slots').doc(C.slotId(a.e, a.r, a.uk));
++
++/* ---------------- agent home: only the caller's own units ---------------- */
++async function home(ctx) {
++  const { user } = ctx; requireRole(user, ['pagent', 'tally']);
++  let rec; try { rec = await S.agentRec(user); } catch (x) { if (x.code === 'FROZEN') return { frozen: true, elections: [] }; throw x; }
++  const list = (await rt().ref('public/res/el').once('value')).val() || {}, out = [];
++  for (const [e, m] of Object.entries(list)) {
++    if (!['open', 'closed'].includes(m.st)) continue;
++    const el = await S.getElection(e), units = [];
++    const unitRows = [], centres = [];
++    if (user.role === 'pagent') for (const [st, c] of Object.entries(rec.stn || {})) {
++      const row = ((await S.getRoster(e, c)) || {})[st]; if (!row) continue;
++      const cl = (await rt().ref(`res/${e}/cl/${st}`).once('value')).val() || {};
++      centres.push({ st, name: row.n, ns: row.ns || null, claimed: Object.entries(cl).map(([sn, o]) => ({ sn, mine: o === user.claims.ek })) });
++      for (const [sn, o] of Object.entries(cl)) if (o === user.claims.ek) unitRows.push({ u: { k: 's', st, sn }, label: `${row.n} · stream ${sn}`, w: row.w, c, reg: row.reg });
++    }
++    else for (const sc of rec.scp || []) {
++      const [lv, cd] = sc.split(':'), cds = lv === 'c' ? [['c', cd], ...C.CONST_WARDS[cd].map(w => ['w', w])] : [[lv, cd]];
++      for (const [l, d] of cds) unitRows.push({ u: { k: 't', lv: l, cd: d }, label: l === 'w' ? C.WARD_NAME[d] + ' ward' : `${l === 'c' ? 'Constituency' : 'County'} ${d}`, reg: await S.regOfScope(e, l, d) });
++    }
++    for (const ur of unitRows) {
++      const uk = C.unitKey(ur.u), st = (await rt().ref(`res/${e}/u/${uk}`).once('value')).val() || {};
++      const races = Object.entries(el.races).filter(([, rc]) => (ur.u.k === 's' ? C.stationInRace(rc, { w: ur.w, c: ur.c }) : C.unitInRace(rc, ur.u)))
++        .map(([r, rc]) => ({ r, pos: rc.pos, lv: rc.lv, cd: rc.cd, cands: rc.cands, s: st[r] || 0 }));
++      units.push({ u: ur.u, label: ur.label, reg: ur.reg, races });
++    }
++    out.push({ e, ty: el.type, name: el.name, st: m.st, rq: !!el.requirePhoto, units, centres });
++  }
++  return { role: user.role, elections: out };
++}
++
++/* ---------------- D-day setup: the agent claims the stream(s) they are covering inside their centre ---------------- */
++async function claim(ctx, body) {
++  const { user } = ctx; requireRole(user, ['pagent']); guard(ctx.flags, { feature: 'results', mutating: true, role: user.role });
++  const e = String(body.e || ''), el = await S.getElection(e), rec = await S.agentRec(user), st = String(body.st || ''), sn = C.normSn(body.sn);
++  const c = rec.stn && rec.stn[st]; if (!c) throw E.forbidden('That polling centre is not assigned to you'); if (!sn) throw E.badRequest('Enter the stream number, e.g. 05');
++  if ((await rt().ref(`public/res/el/${e}/st`).once('value')).val() !== 'open') throw E.conflict('This election is not open');
++  await enforce(`rcl:${user.uid}`, 30, 60); const ek = user.claims.ek, path = `res/${e}/cl/${st}/${sn}`;
++  if (body.action === 'release') { await S.releaseClaim(e, st, sn, ek); return { ok: true }; }
++  const row = ((await S.getRoster(e, c)) || {})[st]; if (!row) throw E.notFound('Centre is not on the roster');
++  if (row.ns && !(/^\d+$/.test(sn) && +sn >= 1 && +sn <= row.ns)) throw E.badRequest(`This centre has streams 01 to ${String(row.ns).padStart(2, '0')}`);
++  const max = (await rt().ref('adm/cfg/maxStreams').once('value')).val() || 5; let mine = 0;
++  for (const cs of Object.keys(rec.stn)) { const cl = (await rt().ref(`res/${e}/cl/${cs}`).once('value')).val() || {}; mine += Object.entries(cl).filter(([k, o]) => o === ek && !(cs === st && k === sn)).length; }
++  if (mine >= max) throw E.conflict(`You can cover at most ${max} streams`);
++  const tx = await rt().ref(path).transaction(cur => (cur == null || cur === ek ? ek : undefined));
++  if (!tx.committed) throw E.conflict('Another agent already covers that stream. Ask HQ if that is wrong.');
++  return { ok: true };
++}
++
++/* ---------------- photo of the signed form (immutable, content-addressed) ---------------- */
++async function photo(ctx, body) {
++  const a = await authUnit(ctx, body);
++  await enforce(`rph:${ctx.user.uid}:${a.uk}`, 8, 3600);
++  const b64 = String(body.data || '').replace(/^data:image\/jpeg;base64,/, '');
++  if (!b64 || b64.length > Math.ceil(PHOTO_MAX * 4 / 3) + 8) throw new AppError(413, 'TOO_LARGE', 'Photo too large: retake closer, it is compressed automatically');
++  const buf = Buffer.from(b64, 'base64');
++  if (buf.length < 5000 || buf.length > PHOTO_MAX || buf[0] !== 0xFF || buf[1] !== 0xD8 || buf[2] !== 0xFF || buf[buf.length - 2] !== 0xFF || buf[buf.length - 1] !== 0xD9) throw E.badRequest('That is not a usable JPEG photo');
++  const ph = C.sha(buf.toString('latin1')).slice(0, 40), file = bucket().file(`forms/${a.e}/${a.r}/${a.uk}/${ph}.jpg`);
++  try { await file.save(buf, { contentType: 'image/jpeg', resumable: false, preconditionOpts: { ifGenerationMatch: 0 }, metadata: { cacheControl: 'private, max-age=0' } }); }
++  catch (x) { if (x.code !== 412) { await logError(ctx, Object.assign(x, { status: 500 })); throw new AppError(503, 'STORAGE', 'Photo storage unavailable, try again'); } }
++  return { ph };
++}
++
++/* ---------------- step 1: first entry -> server-signed token (stateless; nothing stored) ---------------- */
++async function stage(ctx, body) {
++  const a = await authUnit(ctx, body); await enforce(`rs:${ctx.user.uid}`, 40, 60);
++  const nf = formOf(a, body.f);
++  const tok = C.signStep(KEY(), { u: ctx.user.uid, e: a.e, r: a.r, uk: a.uk, h: formHash(a, nf), iat: Date.now() });
++  return { tok, flags: nf.flags, valid: nf.valid, minWaitMs: minWait() };
++}
++
++/* ---------------- step 2: blind re-entry must equal step 1; then ONE transaction seals it forever ---------------- */
++async function confirm(ctx, body) {
++  const a = await authUnit(ctx, body); await enforce(`rc:${ctx.user.uid}`, 20, 60);
++  const key = KEY(), st = C.readStep(key, body.tok);
++  if (!st || st.u !== ctx.user.uid || st.e !== a.e || st.r !== a.r || st.uk !== a.uk) throw E.badRequest('Start again: enter the numbers first');
++  const age = Date.now() - st.iat; if (age > TOKEN_TTL_MS) throw E.badRequest('Entry expired: start again'); if (age < minWait()) throw E.badRequest('Re-enter the numbers from the form, do not copy them');
++  const nf = formOf(a, body.f), h = formHash(a, nf);
++  if (!C.safeEq(h, st.h)) {
++    if (!(await hit(`mm:${ctx.user.uid}:${a.e}:${a.r}:${a.uk}`, 2, 3600))) { // 3rd mismatch locks the unit for HQ review
++      await S.applyEvent({ e: a.e, r: a.r, uk: a.uk, ev: 'hold', why: 'auto: 3 mismatched entries', by: C.pseud(key, ctx.user.uid) }).catch(() => { });
++      throw new AppError(423, 'LOCKED', 'Three entries did not match. This unit is locked: call HQ.');
++    }
++    throw new AppError(409, 'MISMATCH', 'The two entries do not match. Check the form and start again.');
++  }
++  let ph = null;
++  if (body.ph) { ph = String(body.ph); if (!/^[a-f0-9]{40}$/.test(ph) || !(await bucket().file(`forms/${a.e}/${a.r}/${a.uk}/${ph}.jpg`).exists())[0]) throw E.badRequest('Form photo not found: upload it again'); }
++  else if (a.el.requirePhoto) throw E.badRequest('A photo of the signed form is required');
++
++  const pseud = C.pseud(key, ctx.user.uid), ref = slotRef(a), headRef = fs().collection('chain').doc(a.e);
++  const res = await fs().runTransaction(async tx => {
++    const [sl, hd] = await Promise.all([tx.get(ref), tx.get(headRef)]), s = sl.exists ? sl.data() : null;
++    if (!hd.exists || hd.data().st !== 'open') throw E.conflict('This election is not open for results');
++    let v = 1;
++    if (s) {
++      if (s.state === 'held') throw new AppError(423, 'LOCKED', 'This unit is on hold: call HQ.');
++      if (s.state === 'open') v = s.v;
++      else if (s.state === 'sealed' && s.h === h && s.by === pseud) return { dup: true, seq: s.seq, hash: s.eh };
++      else throw E.conflict('These results are already sealed and cannot be changed.');
++    }
++    const core = a.u.k === 's'
++      ? { k: 's', ty: a.el.type, e: a.e, r: a.r, rl: a.race.lv, uk: a.uk, st: a.u.st, sn: a.u.sn, w: a.meta.w, cn: a.meta.cn, reg: nf.reg, v }
++      : { k: 't', ty: a.el.type, e: a.e, r: a.r, rl: a.race.lv, uk: a.uk, lv: a.u.lv, cd: a.u.cd, reg: nf.reg, v };
++    Object.assign(core, { f: { cast: nf.cast, rej: nf.rej, valid: nf.valid, votes: nf.votes }, fl: nf.flags, ph, by: pseud });
++    const en = S.append(tx, key, a.e, hd, core);
++    tx.set(ref, { e: a.e, r: a.r, uk: a.uk, state: 'sealed', v, by: pseud, h, seq: en.seq, eh: en.hash });
++    return { en };
++  });
++  if (res.dup) return { ok: true, dup: true, seq: res.seq, hash: res.hash };
++  const en = res.en, d = C.eventDelta('seal', en.c);
++  const label = a.u.k === 's' ? `${a.meta.name} · ${a.u.sn}` : (a.u.lv === 'w' ? C.WARD_NAME[a.u.cd] + ' tally' : 'Constituency tally');
++  const synced = await S.pushRt(a.e, d, { [`res/${a.e}/feed/${en.seq % 20}`]: { r: a.r, p: label, t: en.c.t, q: en.seq } });
++  await S.pushHead(a.e, en);
++  return { ok: true, seq: en.seq, hash: en.hash, flags: nf.flags, synced };
++}
++
++/* ---------------- staff: view a stored form photo ---------------- */
++async function form(ctx, body) {
++  const { user } = ctx; requireRole(user, ['root', 'special', 'tally', 'pagent']);
++  const e = String(body.e || ''), r = String(body.r || ''), u = C.normUnit(body.u), ph = String(body.ph || '');
++  if (!u || !C.ID.e.test(e) || !C.ID.r.test(r) || !/^[a-f0-9]{40}$/.test(ph)) throw E.badRequest('Bad request');
++  if (user.role === 'pagent') { const rec = await S.agentRec(user); if (u.k !== 's' || !(rec.stn && rec.stn[u.st])) throw E.forbidden(); }
++  await enforce(`rf:${user.uid}`, 60, 60);
++  const [buf] = await bucket().file(`forms/${e}/${r}/${C.unitKey(u)}/${ph}.jpg`).download().catch(() => { throw E.notFound('Photo not found'); });
++  return { raw: { type: 'image/jpeg', buf } };
++}
++
++/* ================= PUBLIC / PARTNER READ-ONLY API (GET, edge-cached) ================= */
++const OPEN_CACHE = 'public, max-age=2, s-maxage=3, stale-while-revalidate=5';
++async function gate(ctx) {
++  const f = ctx.flags; if (f.lockdown && !(ctx.user && ctx.user.role === 'root')) throw E.locked();
++  if (ctx.user && ['root', 'special', 'tally'].includes(ctx.user.role)) { ctx.cache = 'private, no-store'; return; }   // staff screens see results even while public is off
++  if (f.resultsPublicOn === true && !f.kill.resultsPublic) { ctx.cache = OPEN_CACHE; return; }
++  const pk = ctx.pk; if (pk) {
++    const rec = await S.memo('pk:' + pk, 15000, async () => (await rt().ref('pk/' + sha256(pk)).once('value')).val());
++    if (rec && rec.st === 'active') { await enforce(`pk:${rec.id}`, 120, 60); ctx.cache = 'private, max-age=2'; return; }
++  }
++  throw E.off('Public results');
++}
++const q1 = (ctx, k, re) => { const v = String((ctx.query || {})[k] || ''); if (re && !re.test(v)) throw E.badRequest(`Bad ${k}`); return v; };
++async function metaOf(e) {
++  const m = await S.memo('meta:' + e, 20000, async () => (await rt().ref(`res/${e}/meta`).once('value')).val());
++  if (!m) throw E.notFound('Election not found'); return m;
++}
++const raceOf = (m, r) => { const rc = m.races && m.races[r]; if (!rc) throw E.notFound('Race not found'); return { ...rc, cands: rc.c.map(c => ({ id: c.id, n: c.n, p: c.p, own: !!c.o })) }; };
++
++async function pubIndex(ctx) { await gate(ctx); const l = (await rt().ref('public/res/el').once('value')).val() || {}; return { elections: Object.entries(l).map(([e, m]) => ({ e, name: m.n, type: m.ty, state: m.st })) }; }
++async function pubMeta(ctx) {
++  await gate(ctx); const e = q1(ctx, 'e', C.ID.e), m = await metaOf(e);
++  return { e, type: m.ty, name: m.name, party: m.party, state: m.st, photoRequired: !!m.rq, races: Object.entries(m.races).map(([r, x]) => ({ r, pos: x.pos, level: x.lv, code: x.cd, cands: raceOf(m, r).cands })) };
++}
++async function pubHead(ctx) { await gate(ctx); const e = q1(ctx, 'e', C.ID.e); await metaOf(e); const h = (await rt().ref(`res/${e}/head`).once('value')).val() || { seq: 0 }; return { e, seq: h.seq, hash: h.h || C.genesis(e), t: h.t || null }; }
++
++async function liveData(e, r) {
++  return S.memo(`live:${e}:${r}`, 2000, async () => {
++    const b = `res/${e}/d/${r}`, get = async p => (await rt().ref(p).once('value')).val() || {};
++    const [w, c, k, n, t, N, head, feed] = await Promise.all([get(`${b}/w`), get(`${b}/c`), get(`${b}/k`), get(`${b}/n`), get(`${b}/t`), get(`res/${e}/N`), get(`res/${e}/head`), get(`res/${e}/feed`)]);
++    return { roll: { w, c, k, n }, t, N, head, feed: Object.values(feed).sort((x, y) => y.q - x.q).slice(0, 8) };
++  });
++}
++async function pubLive(ctx) {
++  await gate(ctx); const e = q1(ctx, 'e', C.ID.e), r = q1(ctx, 'r', C.ID.r), m = await metaOf(e), rc = raceOf(m, r), d = await liveData(e, r);
++  const inRace = (lv, cd) => C.chainOf(lv, cd)[rc.lv] === rc.cd && C.LV[lv] <= C.LV[rc.lv];
++  const nodes = {}, tally = {}, N = d.N || {};
++  for (const lv of C.UP) {
++    if (C.LV[lv] > C.LV[rc.lv]) continue; nodes[lv] = {};
++    const codes = new Set([...Object.keys(d.roll[lv] || {}), ...Object.keys(N[lv] || {})]);
++    for (const cd of codes) if (inRace(lv, cd)) nodes[lv][cd] = R.stats(d.roll[lv][cd], N[lv] && N[lv][cd], rc.cands);
++  }
++  for (const [lv, o] of Object.entries(d.t || {})) for (const [cd, tn] of Object.entries(o)) {
++    if (tn.x || !inRace(lv, cd)) continue;
++    const roll = (d.roll[lv] || {})[cd], df = R.diff(tn, roll, rc.cands), ns = N[lv] && N[lv][cd];
++    (tally[lv] = tally[lv] || {})[cd] = { cast: tn.cast, rej: tn.rej, valid: tn.valid, v: tn.v || {}, diff: df, partial: !(ns && roll && roll.n >= ns.n), stats: R.stats(tn, ns, rc.cands) };
++  }
++  return { e, type: m.ty, state: m.st, r, pos: rc.pos, level: rc.lv, code: rc.cd, cands: rc.cands, head: d.head ? { seq: d.head.seq, hash: d.head.h, t: d.head.t } : { seq: 0 }, nodes, tally, feed: d.feed };
++}
++async function pubStations(ctx) {
++  await gate(ctx); const e = q1(ctx, 'e', C.ID.e), r = q1(ctx, 'r', C.ID.r), w = q1(ctx, 'w', /^\d{4}$/), m = await metaOf(e), rc = raceOf(m, r);
++  const rows = await S.memo(`stn:${e}:${r}:${w}`, 3000, async () => {
++    const s = await rt().ref(`res/${e}/d/${r}/s`).orderByChild('w').equalTo(w).once('value'), out = [];
++    s.forEach(x => { out.push({ ...x.val() }); }); return out;
++  });
++  const ro = (await S.getRoster(e, C.WARD[w])) || {};
++  return { e, r, w, stations: rows.map(x => ({ st: x.ct, sn: x.sn, name: `${(ro[x.ct] || {}).n || x.ct} · ${x.sn}`, excluded: !!x.x, flags: x.fl ? x.fl.split(',') : [], t: x.t, ...R.stats({ n: 1, reg: x.reg, cast: x.cast, rej: x.rej, valid: x.valid, v: x.v }, null, rc.cands) })) };
++}
++async function pubLedger(ctx) {
++  await gate(ctx); const e = q1(ctx, 'e', C.ID.e), after = Math.max(0, parseInt(q1(ctx, 'after') || '0', 10) || 0), lim = Math.min(200, parseInt(q1(ctx, 'limit') || '100', 10) || 100);
++  await metaOf(e);
++  const D = admin.firestore.FieldPath.documentId();
++  const snap = await fs().collection('ledger').where(D, '>', C.ledgerId(e, after)).where(D, '<=', C.ledgerId(e, 99999999)).orderBy(D).limit(lim).get();
++  const h = (await rt().ref(`res/${e}/head`).once('value')).val() || { seq: 0 };
++  return { e, genesis: C.genesis(e), head: { seq: h.seq, hash: h.h || null }, entries: snap.docs.map(d => { const x = d.data(); return { seq: x.seq, prev: x.prev, hash: x.hash, c: x.c }; }) };
++}
++
++module.exports = { claim, home, photo, stage, confirm, form, pubIndex, pubMeta, pubHead, pubLive, pubStations, pubLedger };
+diff --git a/functions/src/handlers/resultsAdmin.js b/functions/src/handlers/resultsAdmin.js
+new file mode 100644
+index 0000000..0486498
+--- /dev/null
++++ b/functions/src/handlers/resultsAdmin.js
+@@ -0,0 +1,216 @@
++'use strict';
++/* Results control room. Root controls SAFETY (freeze, exclude/restore, hold, open/close/seal, verify, partners).
++ * Nobody, root included, has any route that edits a sealed number. */
++const admin = require('firebase-admin');
++const crypto = require('crypto');
++const { E } = require('../lib/errors');
++const { audit } = require('../lib/audit');
++const { requireRole, requireRecentAuth } = require('../lib/auth');
++const { guard } = require('../lib/flags');
++const { sha256 } = require('../lib/crypto');
++const R = require('../shared/results');
++const C = require('../lib/results');
++const S = require('../lib/rstore');
++const { fs, rt, KEY } = S;
++
++const clean = (s, n) => String(s == null ? '' : s).replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, n);
++const why = b => { const w = clean(b.why, 200); if (w.length < 5) throw E.badRequest('Give a reason (5+ characters)'); return w; };
++const ekOf = email => sha256(String(email).trim().toLowerCase()).slice(0, 20);
++const rootOnly = (ctx, reauth = true) => { requireRole(ctx.user, ['root']); if (reauth) requireRecentAuth(ctx.user, 600); };
++
++/* ---------------- election lifecycle: draft -> open -> closed -> sealed (forward only) ---------------- */
++function cleanRaces(type, party, input) {
++  const keys = Object.keys(input || {}); if (!keys.length || keys.length > 40) throw E.badRequest('Add 1 to 40 races');
++  const out = {};
++  for (const r of keys) {
++    const x = input[r]; if (!C.ID.r.test(r) || !x) throw E.badRequest(`Bad race id "${r}" (a-z, 0-9, 2-12 chars)`);
++    const lv = x.lv, cd = String(x.cd || '');
++    const okCd = lv === 'w' ? C.WARD[cd] : lv === 'c' ? C.CONST[cd] : lv === 'k' ? /^\d{3}$/.test(cd) : lv === 'n' ? cd === 'KE' : false;
++    if (!okCd) throw E.badRequest(`Race ${r}: bad level/code`);
++    const cands = (Array.isArray(x.cands) ? x.cands : []).map((c, i) => ({ id: 'c' + (i + 1), n: clean(c.n, 60), p: clean(c.p, 20), o: !!c.o }));
++    if (!cands.length || cands.length > 30 || cands.some(c => c.n.length < 2) || new Set(cands.map(c => c.n.toLowerCase())).size !== cands.length) throw E.badRequest(`Race ${r}: 1-30 distinct candidate names`);
++    if (type === 'primary') { for (const c of cands) { c.o = true; c.p = party; } }                 // primaries: own party aspirants only
++    else { if (cands.some(c => !c.p)) throw E.badRequest(`Race ${r}: each candidate needs a party`); if (!cands.some(c => c.o)) throw E.badRequest(`Race ${r}: mark at least one candidate as ours`); }
++    out[r] = { pos: clean(x.pos, 80) || r, lv, cd, cands };
++  }
++  return out;
++}
++const pad = (e, c) => `${e}_${c}`;
++async function election(ctx, body) {
++  const { user } = ctx; requireRole(user, ['root', 'special']);
++  const act = String(body.action || 'get');
++  if (act === 'list') { const s = await fs().collection('elections').orderBy('at', 'desc').limit(20).get(); return { rows: s.docs.map(d => { const x = d.data(); return { e: x.id, name: x.name, type: x.type, state: x.state, consts: x.consts }; }) }; }
++  if (act === 'get') { const el = await S.getElection(String(body.e || ''), { fresh: true }); const h = (await fs().collection('chain').doc(el.id).get()).data() || null; return { election: el, chain: h && { seq: h.seq, hash: h.hash, st: h.st } }; }
++  rootOnly(ctx); guard(ctx.flags, { feature: null, mutating: true, role: 'root' });
++  const e = String(body.e || ''); if (!C.ID.e.test(e)) throw E.badRequest('Election id: starts with p (primary) or g (general), e.g. p27ke');
++  const ref = fs().collection('elections').doc(e);
++  if (act === 'create' || act === 'update') {
++    const type = body.type === 'general' ? 'general' : 'primary';
++    if ((type === 'primary') !== (e[0] === 'p')) throw E.badRequest('Primary ids start with p, general ids start with g');
++    const party = clean(body.party, 20) || 'DCP', consts = [...new Set((Array.isArray(body.consts) ? body.consts : []).map(String))];
++    if (!consts.length || consts.some(c => !C.CONST[c])) throw E.badRequest('Pick the constituencies covered');
++    const doc = { id: e, type, name: clean(body.name, 80) || e, party, requirePhoto: body.requirePhoto !== false, consts, races: cleanRaces(type, party, body.races), state: 'draft' };
++    if (act === 'create') await ref.create({ ...doc, by: user.uid, at: admin.firestore.FieldValue.serverTimestamp() });
++    else { const cur = await S.getElection(e, { fresh: true }); if (cur.state !== 'draft') throw E.conflict('Only a draft election can be edited'); if (cur.type !== type) throw E.conflict('Type cannot change'); await ref.update(doc); }
++    S.bust('el:' + e); await audit(ctx, 'results.election.' + act, e, { type }); return { ok: true };
++  }
++  const el = await S.getElection(e, { fresh: true }), chainRef = fs().collection('chain').doc(e), key = KEY();
++  if (act === 'open') {
++    if (el.state !== 'draft') throw E.conflict('Already opened');
++    const N = { w: {}, c: {}, k: {}, n: {} }, add = (o, k, reg, ns) => { const x = o[k] || (o[k] = { n: 0, reg: 0 }); x.n += ns; x.reg += reg; };
++    for (const c of el.consts) {
++      const rows = await S.getRoster(e, c); if (!rows || !Object.keys(rows).length) throw E.badRequest(`Load the polling station roster for constituency ${c} first`);
++      for (const row of Object.values(rows)) { const ns = row.ns || 1; add(N.w, row.w, row.reg, ns); add(N.c, c, row.reg, ns); add(N.k, C.CONST[c], row.reg, ns); add(N.n, 'KE', row.reg, ns); }
++    }
++    for (const [r, rc] of Object.entries(el.races)) { const has = rc.lv === 'w' ? N.w[rc.cd] : rc.lv === 'c' ? N.c[rc.cd] : rc.lv === 'k' ? N.k[rc.cd] : N.n.KE; if (!has || !has.n) throw E.badRequest(`Race ${r} has no stations on the roster`); }
++    await fs().runTransaction(async tx => { if ((await tx.get(chainRef)).exists) throw E.conflict('Chain already exists'); tx.create(chainRef, { seq: 0, hash: C.genesis(e), st: 'open' }); tx.update(ref, { state: 'open', openedAt: admin.firestore.FieldValue.serverTimestamp() }); });
++    const meta = { ty: el.type, name: el.name, party: el.party, st: 'open', rq: el.requirePhoto ? 1 : 0, races: Object.fromEntries(Object.entries(el.races).map(([r, x]) => [r, { pos: x.pos, lv: x.lv, cd: x.cd, c: x.cands }])) };
++    await rt().ref().update({ [`res/${e}/meta`]: meta, [`res/${e}/N`]: N, [`public/res/el/${e}`]: { n: el.name, ty: el.type, st: 'open' } });
++  } else if (act === 'close' || act === 'seal') {
++    const want = act === 'close' ? 'closed' : 'sealed', from = act === 'close' ? 'open' : 'closed';
++    const en = await fs().runTransaction(async tx => {
++      const hd = await tx.get(chainRef); if (!hd.exists || hd.data().st !== from) throw E.conflict(`Election must be ${from} to ${act}`);
++      const en = S.append(tx, key, e, hd, { k: 'x', ev: act, e, why: clean(body.why, 200), by: C.pseud(key, user.uid) });
++      tx.update(chainRef, { st: want }); tx.update(ref, { state: want }); return en;
++    });
++    await rt().ref().update({ [`res/${e}/meta/st`]: want, [`public/res/el/${e}/st`]: want, ...(act === 'seal' ? { [`res/${e}/sealed`]: { seq: en.seq, h: en.hash, t: en.c.t } } : {}) });
++    await S.pushHead(e, en);
++  } else throw E.badRequest('Unknown action');
++  S.bust('el:' + e); S.bust('meta:' + e); await audit(ctx, 'results.election.' + act, e, null); return { ok: true, state: act === 'open' ? 'open' : act === 'close' ? 'closed' : 'sealed' };
++}
++
++/* ---------------- polling station roster per constituency (draft only) ---------------- */
++async function roster(ctx, body) {
++  const { user } = ctx; requireRole(user, ['root', 'special']);
++  const e = String(body.e || ''), c = String(body.c || ''), el = await S.getElection(e, { fresh: true });
++  if (!C.CONST[c]) throw E.badRequest('Unknown constituency');
++  if (body.action !== 'set') { const rows = await S.getRoster(e, c); return { rows: rows || {} }; }
++  guard(ctx.flags, { feature: null, mutating: true, role: user.role });
++  if (el.state !== 'draft') throw E.conflict('Roster is locked once the election is open');
++  const rows = {}, list = Array.isArray(body.rows) ? body.rows : []; if (!list.length || list.length > 800) throw E.badRequest('Send 1 to 800 stations');
++  for (const x of list) {
++    const st = String(x.st || '').trim(), w = String(x.w || '').trim(), reg = Number(x.reg);
++    if (!C.ID.st.test(st) || rows[st]) throw E.badRequest(`Bad or duplicate station id "${st}"`);
++    if (!(C.CONST_WARDS[c] || []).includes(w)) throw E.badRequest(`Station ${st}: ward ${w} is not in constituency ${c}`);
++    if (!Number.isInteger(reg) || reg < 1 || reg > 100000) throw E.badRequest(`Station ${st}: bad registered count`);
++    const ns = x.ns == null || x.ns === '' ? null : Number(x.ns); if (ns != null && (!Number.isInteger(ns) || ns < 1 || ns > 40)) throw E.badRequest(`Centre ${st}: streams must be 1 to 40`);
++    rows[st] = { n: clean(x.n, 70) || st, w, reg, ...(ns ? { ns } : {}) };
++  }
++  await fs().collection('rosters').doc(pad(e, c)).set({ rows, by: user.uid, at: admin.firestore.FieldValue.serverTimestamp() });
++  S.bust(`ro:${e}:${c}`);
++  const sum = {}; for (const r of Object.values(rows)) { const s = sum[r.w] || (sum[r.w] = { n: 0, reg: 0 }); s.n++; s.reg += r.reg; }
++  await audit(ctx, 'results.roster', pad(e, c), { n: list.length });
++  return { ok: true, stations: list.length, wards: sum };
++}
++
++/* ---------------- assign stations / scopes to agents ---------------- */
++function cleanAssign(b) {
++  const stn = {}, scp = [];
++  for (const x of Array.isArray(b.stations) ? b.stations : []) { if (!C.CONST[String(x.c)] || !C.ID.st.test(String(x.st))) throw E.badRequest('Bad station assignment'); stn[x.st] = String(x.c); }
++  for (const x of Array.isArray(b.scopes) ? b.scopes : []) { const u = C.normUnit({ k: 't', lv: x.lv, cd: x.cd }); if (!u || (u.lv === 'w' ? !C.WARD[u.cd] : u.lv === 'c' ? !C.CONST[u.cd] : false)) throw E.badRequest('Bad tally scope'); scp.push(`${u.lv}:${u.cd}`); }
++  if (Object.keys(stn).length > 5 || scp.length > 12) throw E.badRequest('Too many assignments');
++  return { stn, scp };
++}
++/** Root can cap how many agents may be posted to one centre (e.g. the number of streams, once known). */
++async function checkCaps(ek, stn) {
++  const all = (await rt().ref('adm/agents').once('value')).val() || {}, cfg = (await rt().ref('adm/cfg/maxAgents').once('value')).val() || {};
++  for (const st of Object.keys(stn)) {
++    const cap = cfg[st]; if (!cap) continue;
++    const n = Object.entries(all).filter(([k, a]) => k !== ek && a.role === 'pagent' && a.st !== 'frozen' && a.stn && a.stn[st]).length;
++    if (n >= cap) throw E.conflict(`Centre ${st} already has its maximum of ${cap} agents`);
++  }
++}
++async function limits(ctx, body) {
++  rootOnly(ctx); const upd = {};
++  if (body.maxStreams != null) { const n = Number(body.maxStreams); if (!Number.isInteger(n) || n < 1 || n > 20) throw E.badRequest('Streams per agent: 1 to 20'); upd['adm/cfg/maxStreams'] = n; }
++  if (body.st != null) { const st = String(body.st); if (!C.ID.st.test(st)) throw E.badRequest('Bad centre id'); const n = body.maxAgents == null || body.maxAgents === '' ? null : Number(body.maxAgents); if (n != null && (!Number.isInteger(n) || n < 1 || n > 50)) throw E.badRequest('Max agents: 1 to 50 (blank = no limit)'); upd[`adm/cfg/maxAgents/${st}`] = n; }
++  if (!Object.keys(upd).length) throw E.badRequest('Nothing to set');
++  await rt().ref().update(upd); await audit(ctx, 'results.limits', null, upd); return { ok: true };
++}
++/** Staff can free a stream claim (lost phone, wrong stream) while nothing is sealed for it. */
++async function claimAdmin(ctx, body) {
++  requireRole(ctx.user, ['root', 'special']); const e = String(body.e || ''), st = String(body.st || ''), sn = C.normSn(body.sn); if (!sn || !C.ID.st.test(st)) throw E.badRequest('Bad request');
++  await S.getElection(e); const ok = await S.releaseClaim(e, st, sn, null); await audit(ctx, 'results.claim.release', `${e}/${st}/${sn}`, null); return { ok: true, released: ok };
++}
++
++async function setAgentRec(email, name, role, extra) {
++  const ek = ekOf(email); await rt().ref(`adm/agents/${ek}`).update({ em: email, nm: name || '', role, ...extra }); return ek;
++}
++async function assign(ctx, body) {
++  const { user } = ctx; requireRole(user, ['root', 'special']); guard(ctx.flags, { feature: null, mutating: true, role: user.role });
++  const email = String(body.email || '').trim().toLowerCase(), ek = ekOf(email), rec = (await rt().ref(`adm/agents/${ek}`).once('value')).val();
++  if (!rec) throw E.notFound('No party agent or tally officer with that email (add them in Team first)');
++  const { stn, scp } = cleanAssign(body);
++  if (rec.role === 'pagent') await checkCaps(ek, stn);
++  await rt().ref(`adm/agents/${ek}`).update({ stn: rec.role === 'pagent' ? stn : null, scp: rec.role === 'tally' ? scp : null });
++  await fs().collection('invites').doc(sha256(email)).update({ stn, scp }).catch(() => { });
++  await audit(ctx, 'results.assign', ek, { n: Object.keys(stn).length + scp.length }); return { ok: true };
++}
++
++/* ---------------- root: freeze agents, exclude/restore/reopen/hold units ---------------- */
++async function ctl(ctx, body) {
++  rootOnly(ctx); const ev = String(body.action || ''), e = String(body.e || ''), r = String(body.r || ''), u = C.normUnit(body.u);
++  if (!u || !C.ID.r.test(r)) throw E.badRequest('Bad request'); await S.getElection(e);
++  const out = await S.applyEvent({ e, r, uk: C.unitKey(u), ev, why: why(body), by: C.pseud(KEY(), ctx.user.uid) });
++  await audit(ctx, 'results.' + ev, `${e}/${r}/${C.unitKey(u)}`, { seq: out.seq }); return { ok: true, ...out };
++}
++async function agent(ctx, body) {
++  rootOnly(ctx); const email = String(body.email || '').trim().toLowerCase(), act = body.action, w = why(body), ek = ekOf(email);
++  if (!['freeze', 'unfreeze'].includes(act)) throw E.badRequest('Unknown action');
++  const rec = (await rt().ref(`adm/agents/${ek}`).once('value')).val(); if (!rec) throw E.notFound('Agent not found');
++  await rt().ref(`adm/agents/${ek}`).update({ st: act === 'freeze' ? 'frozen' : 'active' });
++  await fs().collection('invites').doc(sha256(email)).update({ frozen: act === 'freeze' }).catch(() => { });
++  if (act === 'freeze' && rec.uid) await admin.auth().revokeRefreshTokens(rec.uid);   // signed out everywhere; next call is refused anyway
++  if (act === 'freeze') { const l = (await rt().ref('public/res/el').once('value')).val() || {}; for (const e of Object.keys(l)) { const cl = (await rt().ref(`res/${e}/cl`).once('value')).val() || {}; for (const [st, m] of Object.entries(cl)) for (const [sn, o] of Object.entries(m)) if (o === ek) await S.releaseClaim(e, st, sn, ek).catch(() => { }); } }   // free streams with no sealed results so another agent can cover them
++  let done = 0, more = false;
++  const wantDeduct = act === 'freeze' && body.deduct === true, wantRestore = act === 'unfreeze' && body.restore === true;
++  if ((wantDeduct || wantRestore) && rec.uid) {
++    const ps = C.pseud(KEY(), rec.uid), tag = `freeze:${ek}`, list = await fs().collection('slots').where('by', '==', ps).get();
++    for (const d of list.docs) {
++      const s = d.data(), openEl = (await rt().ref(`public/res/el/${s.e}/st`).once('value')).val();
++      if (!['open', 'closed'].includes(openEl)) continue;
++      if (wantDeduct && s.state === 'sealed') { if (done >= 60) { more = true; break; } await S.applyEvent({ e: s.e, r: s.r, uk: s.uk, ev: 'exclude', why: tag, by: C.pseud(KEY(), ctx.user.uid) }); done++; }
++      if (wantRestore && s.state === 'excluded' && s.exWhy === tag) { if (done >= 60) { more = true; break; } await S.applyEvent({ e: s.e, r: s.r, uk: s.uk, ev: 'restore', why: 'unfreeze', by: C.pseud(KEY(), ctx.user.uid) }); done++; }
++    }
++  }
++  await audit(ctx, 'results.agent.' + act, ek, { why: w, done, deduct: wantDeduct, restore: wantRestore }); return { ok: true, adjusted: done, more };
++}
++
++/* ---------------- integrity: re-walk the chain, rebuild roll-ups from it, report/repair drift ---------------- */
++async function verify(ctx, body) {
++  rootOnly(ctx); const e = String(body.e || ''); await S.getElection(e);
++  const D = admin.firestore.FieldPath.documentId(), entries = []; let last = C.ledgerId(e, 0);
++  for (;;) { const s = await fs().collection('ledger').where(D, '>', last).where(D, '<=', C.ledgerId(e, 99999999)).orderBy(D).limit(500).get(); s.docs.forEach(d => entries.push(d.data())); if (s.size < 500) break; last = s.docs[s.size - 1].id; }
++  const chain = C.verifyChain(e, entries, KEY()), head = (await fs().collection('chain').doc(e).get()).data() || {};
++  const headOk = chain.ok && head.seq === chain.seq && head.hash === chain.hash;
++  const want = C.rebuild(entries), have = {};
++  for (const sub of ['d', 'u', 'fl']) Object.assign(have, C.flatten(`res/${e}/${sub}`, (await rt().ref(`res/${e}/${sub}`).once('value')).val()));
++  const bad = C.compare(want, have); let repaired = false;
++  if (body.repair === true && chain.ok && headOk && bad.length) {
++    const upd = {}; for (const b of bad) upd[b.path] = b.want; const keys = Object.keys(upd);
++    for (let i = 0; i < keys.length; i += 400) await rt().ref().update(Object.fromEntries(keys.slice(i, i + 400).map(k => [k, upd[k]])));
++    repaired = true;
++  }
++  await audit(ctx, 'results.verify', e, { ok: chain.ok && headOk, drift: bad.length, repaired });
++  return { entries: entries.length, chain: { ok: chain.ok, headOk, bad: chain.bad || null, why: chain.why || null, seq: chain.seq, hash: chain.hash }, drift: bad.length, sample: bad.slice(0, 15), repaired };
++}
++
++/* ---------------- partner keys for read-only consumers ---------------- */
++async function partner(ctx, body) {
++  rootOnly(ctx); const act = String(body.action || 'list');
++  if (act === 'list') return { rows: Object.entries((await rt().ref('adm/partners').once('value')).val() || {}).map(([id, p]) => ({ id, name: p.name, st: p.st, t: p.t })) };
++  if (act === 'create') {
++    const name = clean(body.name, 60); if (name.length < 2) throw E.badRequest('Name the partner');
++    const id = crypto.randomBytes(4).toString('hex'), key = 'dcpk_' + crypto.randomBytes(24).toString('base64url'), hk = sha256(key), t = Date.now();
++    await rt().ref().update({ [`pk/${hk}`]: { id, name, st: 'active' }, [`adm/partners/${id}`]: { name, st: 'active', t, hk } });
++    await audit(ctx, 'results.partner.create', id, { name }); return { id, key, note: 'Shown once. Send as header X-Partner-Key.' };
++  }
++  if (act === 'revoke') {
++    const id = String(body.id || ''), p = (await rt().ref(`adm/partners/${id}`).once('value')).val(); if (!p) throw E.notFound();
++    await rt().ref().update({ [`pk/${p.hk}/st`]: 'revoked', [`adm/partners/${id}/st`]: 'revoked' }); S.bust('pk:');
++    await audit(ctx, 'results.partner.revoke', id, null); return { ok: true };
++  }
++  throw E.badRequest('Unknown action');
++}
++
++module.exports = { limits, claimAdmin, checkCaps, election, roster, assign, ctl, agent, verify, partner, setAgentRec, ekOf, cleanAssign };
+diff --git a/functions/src/handlers/root.js b/functions/src/handlers/root.js
+index 7ce75d7..2b1d997 100644
+--- a/functions/src/handlers/root.js
++++ b/functions/src/handlers/root.js
+@@ -6,7 +6,7 @@ const { merge, publicSubset, DEFAULTS, invalidate } = require('../lib/flags');
+ const { E } = require('../lib/errors');
+ const { audit } = require('../lib/audit');
+ 
+-const BOOL = ['lockdown', 'readOnly', 'isNomCampaign', 'liveBoost', 'requirePhoneLast4'];
++const BOOL = ['lockdown', 'readOnly', 'resultsPublicOn', 'isNomCampaign', 'liveBoost', 'requirePhoneLast4'];
+ const DATE = /^\d{4}-\d{2}-\d{2}$/;
+ 
+ async function setFlags(ctx, body) {
+diff --git a/functions/src/lib/auth.js b/functions/src/lib/auth.js
+index ba707ce..5af412c 100644
+--- a/functions/src/lib/auth.js
++++ b/functions/src/lib/auth.js
+@@ -1,7 +1,7 @@
+ 'use strict';
+ const admin = require('firebase-admin');
+ const { AppError, E } = require('./errors');
+-const ADMIN_ROLES = ['root', 'special', 'candidate', 'agent'];
++const ADMIN_ROLES = ['root', 'special', 'candidate', 'agent', 'pagent', 'tally'];
+ 
+ /** Roles come ONLY from custom claims set by the server (claimInvite / bootstrap). Anyone else is a plain member. */
+ async function authenticate(req, { required = true, strict = false } = {}) {
+diff --git a/functions/src/lib/flags.js b/functions/src/lib/flags.js
+index f521742..96ded6e 100644
+--- a/functions/src/lib/flags.js
++++ b/functions/src/lib/flags.js
+@@ -6,7 +6,7 @@ const { E } = require('./errors');
+ 
+ const FLAG_TTL_MS = 20000;
+ const DEFAULTS = {
+-  v: 1, lockdown: false, readOnly: false,
++  v: 1, lockdown: false, readOnly: false, resultsPublicOn: false,   // public/partner-less results stay hidden until root turns this on (fail closed)
+   kill: { selfRegister: false, adminRegister: false, import: false, signIn: false, referrals: false, points: false,
+     publicStats: false, bigScreen: false, polls: false, voting: false, results: false, resultsPublic: false, uploads: false, export: false, aspirants: false, aspirantEdit: false, voices: false, updates: false },
+   isNomCampaign: false, nominationDate: '2027-05-08', electionDate: '2027-08-10',
+diff --git a/functions/src/lib/results.js b/functions/src/lib/results.js
+new file mode 100644
+index 0000000..c2f2f05
+--- /dev/null
++++ b/functions/src/lib/results.js
+@@ -0,0 +1,135 @@
++'use strict';
++/* Results engine core (pure: no Firestore/RTDB calls, so it is fully unit-tested).
++ * LEDGER: every sealed result, tally and control event is one immutable entry in a per-election hash chain:
++ *   hash = sha256(prevHash | canonical(core)),  sig = HMAC(serverKey, hash).
++ * Anyone holding the public chain can detect an altered or removed entry; only the server can have produced a valid sig.
++ * ROLL-UPS (RTDB) are DERIVED from the ledger and can be rebuilt from it at any time (see rebuild). */
++const crypto = require('crypto');
++const geoData = require('../shared/geo-nakuru');
++
++const sha = s => crypto.createHash('sha256').update(s).digest('hex');
++const hmac = (key, s) => crypto.createHmac('sha256', key).update(s).digest('hex');
++const deriveKey = pepper => crypto.createHmac('sha256', String(pepper)).update('dcp-results-v1').digest();   // no extra secret to manage
++const pseud = (key, uid) => hmac(key, 'by:' + uid).slice(0, 12);   // public ledger shows a pseudonym, never a Firebase uid
++const safeEq = (a, b) => { const x = Buffer.from(String(a)), y = Buffer.from(String(b)); return x.length === y.length && crypto.timingSafeEqual(x, y); };
++
++function canon(v) {
++  if (Array.isArray(v)) return '[' + v.map(canon).join(',') + ']';
++  if (v && typeof v === 'object') return '{' + Object.keys(v).sort().filter(k => v[k] !== undefined).map(k => JSON.stringify(k) + ':' + canon(v[k])).join(',') + '}';
++  return JSON.stringify(v === undefined ? null : v);
++}
++const genesis = e => sha('DCP-RESULTS-GENESIS:' + e);
++const entryHash = (prev, core) => sha(prev + '|' + canon(core));
++const mkEntry = (key, e, seq, prev, core) => { const hash = entryHash(prev, core); return { e, seq, prev, hash, sig: hmac(key, hash), c: core }; };
++
++/** Walk entries (ascending, contiguous from 1). Returns {ok, seq, hash, bad?}. keyForSig optional (server-side check). */
++function verifyChain(e, entries, key) {
++  let prev = genesis(e), seq = 0;
++  for (const en of entries) {
++    if (en.seq !== seq + 1) return { ok: false, bad: en.seq, why: 'GAP' };
++    if (en.prev !== prev) return { ok: false, bad: en.seq, why: 'PREV' };
++    if (en.hash !== entryHash(prev, en.c)) return { ok: false, bad: en.seq, why: 'HASH' };
++    if (key && !safeEq(en.sig, hmac(key, en.hash))) return { ok: false, bad: en.seq, why: 'SIG' };
++    prev = en.hash; seq = en.seq;
++  }
++  return { ok: true, seq, hash: prev };
++}
++
++/* ---------- step token: stateless double-entry (no Firestore write for the first entry) ---------- */
++const b64 = s => Buffer.from(s).toString('base64url');
++function signStep(key, p) { const body = b64(JSON.stringify(p)); return body + '.' + hmac(key, 'step:' + body); }
++function readStep(key, tok) {
++  const i = String(tok || '').indexOf('.'); if (i < 1) return null;
++  const body = tok.slice(0, i), sig = tok.slice(i + 1);
++  if (!safeEq(sig, hmac(key, 'step:' + body))) return null;
++  try { return JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch (e) { return null; }
++}
++
++/* ---------- geography (ward -> constituency -> county) ---------- */
++const WARD = {}, CONST = {}, CONST_WARDS = {}, WARD_NAME = {};
++for (const [kc, , cons] of geoData.counties) for (const [cc, , wards] of cons) { CONST[cc] = kc; CONST_WARDS[cc] = wards.map(w => w[0]); for (const w of wards) { WARD[w[0]] = cc; WARD_NAME[w[0]] = w[1]; } }
++const LV = { s: 0, w: 1, c: 2, k: 3, n: 4 }, UP = ['w', 'c', 'k', 'n'];
++const RACE_LV = { ward: 'w', const: 'c', county: 'k', national: 'n' };
++const chainOf = (lv, cd) => { const o = {}; if (lv === 'w') { o.w = cd; o.c = WARD[cd]; } else if (lv === 'c') o.c = cd; else if (lv === 'k') o.k = cd; if (o.c) o.k = CONST[o.c]; o.n = 'KE'; return o; };
++const stationInRace = (race, st) => { const ch = { w: st.w, c: st.c, k: CONST[st.c], n: 'KE' }; return ch[race.lv] === race.cd; };
++const unitInRace = (race, u) => { if (u.k !== 't') return false; const ch = chainOf(u.lv, u.cd); return LV[u.lv] <= LV[race.lv] && ch[race.lv] === race.cd && (u.lv === 'w' ? !!WARD[u.cd] : u.lv === 'c' ? !!CONST[u.cd] : u.lv === 'k' ? /^\d{3}$/.test(u.cd) : false); };
++/** a tally officer assigned a constituency may also key that constituency's wards */
++const tallyAllowed = (scp, u) => Array.isArray(scp) && (scp.includes(`${u.lv}:${u.cd}`) || (u.lv === 'w' && scp.includes(`c:${WARD[u.cd]}`)));
++
++const ID = { e: /^[pg][a-z0-9]{2,11}$/, r: /^[a-z0-9]{2,12}$/, st: /^[A-Za-z0-9_-]{3,24}$/ };
++/** stream label inside a centre: '5' and '05' are the same stream; letters allowed (e.g. 'A') */
++const normSn = s => { s = String(s == null ? '' : s).trim().toUpperCase(); if (/^\d{1,2}$/.test(s)) return s.padStart(2, '0'); return /^[A-Z0-9]{1,4}$/.test(s) ? s : null; };
++function normUnit(u) {
++  u = u || {};
++  if (u.k === 's' && ID.st.test(String(u.st)) && normSn(u.sn)) return { k: 's', st: String(u.st), sn: normSn(u.sn) };
++  if (u.k === 't' && ['w', 'c', 'k'].includes(u.lv) && /^\d{3,4}$/.test(String(u.cd))) return { k: 't', lv: u.lv, cd: String(u.cd) };
++  return null;
++}
++const unitKey = u => (u.k === 's' ? `S-${u.st}_${u.sn}` : `T-${u.lv}-${u.cd}`);
++const slotId = (e, r, uk) => `${e}_${r}_${uk}`;
++const ledgerId = (e, seq) => `${e}_${String(seq).padStart(8, '0')}`;
++
++/* ---------- RTDB deltas. inc: additive paths; set: absolute paths (null removes). ---------- */
++const flat = (base, o, out) => { for (const [k, v] of Object.entries(o)) { if (v && typeof v === 'object') flat(`${base}/${k}`, v, out); else out[`${base}/${k}`] = v; } return out; };
++function nodeSet(base, c) { // station or tally node (absolute values, kept even when excluded so admins can still inspect them)
++  const o = { ct: c.st || null, sn: c.sn || null, w: c.w || c.cd || null, reg: c.reg || 0, cast: c.f.cast, rej: c.f.rej, valid: c.f.valid, v: c.f.votes, t: c.t };
++  if (c.fl && c.fl.length) o.fl = c.fl.join(',');
++  return flat(base, o, {});
++}
++const base = c => `res/${c.e}/d/${c.r}`;
++const nodePath = c => (c.k === 's' ? `${base(c)}/s/${c.st}_${c.sn}` : `${base(c)}/t/${c.lv}/${c.cd}`);
++const statusPath = c => `res/${c.e}/u/${c.uk}/${c.r}`;
++/** Station contribution to w/c/k/n roll-ups, up to the race level. sign=+1 add, -1 remove. */
++function incFor(c, sign) {
++  const inc = {}; if (c.k !== 's') return inc;
++  const codes = { w: c.w, c: c.cn, k: CONST[c.cn], n: 'KE' }, top = LV[c.rl];
++  const add = (p, n) => { if (n) inc[p] = (inc[p] || 0) + sign * n; };
++  for (const lv of UP) if (LV[lv] <= top) {
++    const p = `${base(c)}/${lv}/${codes[lv]}`;
++    add(`${p}/n`, 1); add(`${p}/reg`, c.reg); add(`${p}/cast`, c.f.cast); add(`${p}/rej`, c.f.rej); add(`${p}/valid`, c.f.valid);
++    for (const [id, n] of Object.entries(c.f.votes)) add(`${p}/v/${id}`, n);
++  }
++  return inc;
++}
++/** What RTDB must change when `ev` happens to a unit whose sealed core is `src` (null for hold/release). */
++function eventDelta(ev, src, ctx) {
++  const inc = {}, set = {};
++  if (ev === 'seal') { Object.assign(inc, incFor(src, +1)); Object.assign(set, nodeSet(nodePath(src), src)); set[statusPath(src)] = 1; if (src.fl && src.fl.length) set[`res/${src.e}/fl/${src.r}/${src.uk}`] = src.fl.join(','); }
++  else if (ev === 'exclude') { Object.assign(inc, incFor(src, -1)); set[`${nodePath(src)}/x`] = 1; set[statusPath(src)] = 2; }
++  else if (ev === 'restore') { Object.assign(inc, incFor(src, +1)); set[`${nodePath(src)}/x`] = null; set[statusPath(src)] = 1; }
++  else if (ev === 'reopen') { set[nodePath(src)] = null; set[statusPath(src)] = null; set[`res/${src.e}/fl/${src.r}/${src.uk}`] = null; }
++  else if (ev === 'hold') set[`res/${ctx.e}/u/${ctx.uk}/${ctx.r}`] = 3;
++  else if (ev === 'release') set[`res/${ctx.e}/u/${ctx.uk}/${ctx.r}`] = null;
++  return { inc, set };
++}
++
++/** Rebuild every derived RTDB leaf (res/{e}/d, u, fl) from the ledger alone. Returns a flat {path: value} map without zeros. */
++function rebuild(entries) {
++  const units = new Map();
++  for (const { c } of entries) {
++    if (c.k === 's' || c.k === 't') units.set(`${c.r}|${c.uk}`, { st: 'ok', src: c, hold: false });
++    else if (c.k === 'x' && c.uk) {
++      const id = `${c.r}|${c.uk}`, u = units.get(id) || { st: 'none', src: null, hold: false }; units.set(id, u);
++      if (c.ev === 'exclude') u.st = 'ex'; else if (c.ev === 'restore') u.st = 'ok';
++      else if (c.ev === 'reopen') { u.st = 'none'; u.src = null; } else if (c.ev === 'hold') u.hold = true; else if (c.ev === 'release') u.hold = false;
++      u.ctx = { e: c.e, r: c.r, uk: c.uk };
++    }
++  }
++  const out = {}, put = (inc, set) => { for (const [p, n] of Object.entries(inc)) out[p] = (out[p] || 0) + n; for (const [p, v] of Object.entries(set)) { if (v === null) { for (const k of Object.keys(out)) if (k.startsWith(p + '/')) delete out[k]; delete out[p]; } else out[p] = v; } };
++  for (const u of units.values()) {
++    if (u.src && (u.st === 'ok' || u.st === 'ex')) { put(...Object.values(eventDelta('seal', u.src))); if (u.st === 'ex') put(...Object.values(eventDelta('exclude', u.src))); }
++    else if (u.hold && u.ctx) put(...Object.values(eventDelta('hold', null, u.ctx)));
++  }
++  for (const k of Object.keys(out)) if (out[k] === 0) delete out[k];
++  return out;
++}
++/** Flatten an RTDB snapshot (nested) into the same path map, dropping zeros, so it can be compared with rebuild(). */
++function flatten(prefix, tree) { const out = flat(prefix, tree || {}, {}); for (const k of Object.keys(out)) if (out[k] === 0 || out[k] == null) delete out[k]; return out; }
++function compare(want, have) {
++  const bad = []; for (const k of new Set([...Object.keys(want), ...Object.keys(have)])) if (want[k] !== have[k]) bad.push({ path: k, want: want[k] === undefined ? null : want[k], have: have[k] === undefined ? null : have[k] });
++  return bad;
++}
++
++module.exports = { sha, hmac, deriveKey, pseud, safeEq, canon, genesis, entryHash, mkEntry, verifyChain, signStep, readStep,
++  WARD, CONST, CONST_WARDS, WARD_NAME, LV, UP, RACE_LV, chainOf, stationInRace, unitInRace, tallyAllowed, ID, normSn, normUnit, unitKey, slotId, ledgerId,
++  incFor, nodeSet, nodePath, statusPath, eventDelta, rebuild, flatten, compare };
+diff --git a/functions/src/lib/rstore.js b/functions/src/lib/rstore.js
+new file mode 100644
+index 0000000..ee509b2
+--- /dev/null
++++ b/functions/src/lib/rstore.js
+@@ -0,0 +1,101 @@
++'use strict';
++/* Results storage helpers: caches, election/roster/agent lookups, the ONE transactional append path, RTDB sync.
++ * There is deliberately no function anywhere that updates or deletes a ledger entry. */
++const admin = require('firebase-admin');
++const { E, AppError } = require('./errors');
++const secrets = require('./secrets');
++const C = require('./results');
++
++const fs = () => admin.firestore(), rt = () => admin.database();
++const sleep = ms => new Promise(r => setTimeout(r, ms));
++let _key = null;
++const KEY = () => _key || (_key = C.deriveKey(secrets.ID_PEPPER.value()));
++
++const cache = new Map();
++async function memo(key, ttl, fn) {
++  const c = cache.get(key); if (c && Date.now() - c.t < ttl) return c.v;
++  const v = await fn(); cache.set(key, { t: Date.now(), v }); if (cache.size > 300) cache.delete(cache.keys().next().value); return v;
++}
++const bust = prefix => { for (const k of [...cache.keys()]) if (k.startsWith(prefix)) cache.delete(k); };
++
++async function getElection(e, { fresh } = {}) {
++  if (!C.ID.e.test(String(e || ''))) throw E.badRequest('Bad election id');
++  if (fresh) bust('el:' + e);
++  const el = await memo('el:' + e, 30000, async () => { const s = await fs().collection('elections').doc(e).get(); return s.exists ? s.data() : null; });
++  if (!el) throw E.notFound('Election not found');
++  return el;
++}
++/** roster rows: {stationId: {n, w, reg}} for one constituency. Immutable once the election is open. */
++const getRoster = (e, c) => memo(`ro:${e}:${c}`, 60000, async () => { const s = await fs().collection('rosters').doc(`${e}_${c}`).get(); return s.exists ? s.data().rows : null; });
++const regOfScope = (e, lv, cd) => memo(`rg:${e}:${lv}:${cd}`, 300000, async () => ((await rt().ref(`res/${e}/N/${lv}/${cd}`).once('value')).val() || {}).reg || 0);
++
++/** Agent/tally record, read fresh every time so a freeze takes effect on the very next call. */
++async function agentRec(user) {
++  const ek = user.claims && user.claims.ek;
++  if (!ek) throw E.forbidden('No assignment on this account');
++  const rec = (await rt().ref(`adm/agents/${ek}`).once('value')).val();
++  if (!rec || rec.role !== user.role) throw E.forbidden('No assignment on this account');
++  if (rec.uid && rec.uid !== user.uid) throw E.forbidden();
++  if (rec.st === 'frozen') throw new AppError(403, 'FROZEN', 'Your account is frozen by HQ. Contact your supervisor.');
++  return rec;
++}
++
++async function pushRt(e, d, extra) {
++  const upd = {};
++  for (const [p, n] of Object.entries(d.inc)) upd[p] = admin.database.ServerValue.increment(n);
++  Object.assign(upd, d.set, extra || {});
++  if (!Object.keys(upd).length) return true;
++  for (let i = 0; ; i++) {
++    try { await rt().ref().update(upd); return true; }
++    catch (err) { if (i >= 2) { console.error('rtdb sync failed', e, err.message); return false; } await sleep(150 * (i + 1)); }
++  }
++}
++async function pushHead(e, en) {
++  const head = { seq: en.seq, h: en.hash, t: en.c.t };
++  try { await rt().ref(`res/${e}/head`).transaction(cur => (cur && cur.seq >= en.seq ? undefined : head)); } catch (err) { console.error('head sync', err.message); }
++}
++
++/** Create-only append inside a transaction body. `hd` is the chain head snapshot read in the same transaction. */
++function append(tx, key, e, hd, core) {
++  const h = hd.data(), seq = h.seq + 1, en = C.mkEntry(key, e, seq, h.hash, { ...core, t: Date.now() });
++  tx.create(fs().collection('ledger').doc(C.ledgerId(e, seq)), en);   // create() fails if that seq already exists: no overwrite possible
++  tx.update(fs().collection('chain').doc(e), { seq, hash: en.hash });
++  return en;
++}
++
++/** Control events (root/system only): exclude | restore | reopen | hold | release. Values are never edited: derived roll-ups are
++ * adjusted by an exact opposite delta, and the event itself is chained into the public ledger. */
++async function applyEvent({ e, r, uk, ev, why, by }) {
++  const key = KEY(), slotRef = fs().collection('slots').doc(C.slotId(e, r, uk)), headRef = fs().collection('chain').doc(e);
++  const out = await fs().runTransaction(async tx => {
++    const [sl, hd] = await Promise.all([tx.get(slotRef), tx.get(headRef)]);
++    if (!hd.exists) throw E.conflict('Election is not open');
++    if (hd.data().st === 'sealed') throw E.conflict('Election is sealed: nothing can change');
++    const s = sl.exists ? sl.data() : null;
++    let next, srcSeq = null;
++    if (ev === 'exclude') { if (!s || s.state !== 'sealed') throw E.conflict('Only a sealed result can be excluded'); next = { ...s, state: 'excluded', exWhy: why }; srcSeq = s.seq; }
++    else if (ev === 'restore') { if (!s || s.state !== 'excluded') throw E.conflict('Only an excluded result can be restored'); next = { ...s, state: 'sealed', exWhy: null }; srcSeq = s.seq; }
++    else if (ev === 'reopen') { if (!s || s.state !== 'excluded') throw E.conflict('Exclude the result first; only an excluded slot can be reopened'); next = { e, r, uk, state: 'open', v: s.v + 1, by: null, h: null, seq: null, prevSeq: s.seq }; srcSeq = s.seq; }
++    else if (ev === 'hold') { if (s && s.state !== 'open') throw E.conflict('Only a unit with no sealed result can be put on hold (exclude a sealed one instead)'); next = { e, r, uk, ...(s || { v: 1 }), state: 'held', hWhy: why }; }
++    else if (ev === 'release') { if (!s || s.state !== 'held') throw E.conflict('Not on hold'); next = { ...s, state: 'open', hWhy: null }; }
++    else throw E.badRequest('Unknown action');
++    const src = srcSeq ? await tx.get(fs().collection('ledger').doc(C.ledgerId(e, srcSeq))) : null;
++    const en = append(tx, key, e, hd, { k: 'x', ev, e, r, uk, why, by, ref: srcSeq });
++    tx.set(slotRef, next);
++    return { en, src: src && src.data().c };
++  });
++  const d = C.eventDelta(ev, out.src, { e, r, uk });
++  const ok = await pushRt(e, d);
++  await pushHead(e, out.en);
++  return { seq: out.en.seq, synced: ok };
++}
++
++/** Free a stream claim (only while nothing has been sealed for it). expectEk=null means staff override. */
++async function releaseClaim(e, st, sn, expectEk) {
++  const uk = C.unitKey({ k: 's', st, sn });
++  if ((await rt().ref(`res/${e}/u/${uk}`).once('value')).val()) throw E.conflict('Results already exist for this stream: ask HQ to exclude them first');
++  const tx = await rt().ref(`res/${e}/cl/${st}/${sn}`).transaction(cur => (cur == null ? undefined : (!expectEk || cur === expectEk) ? null : undefined));
++  return tx.committed;
++}
++
++module.exports = { releaseClaim, fs, rt, KEY, memo, bust, getElection, getRoster, regOfScope, agentRec, pushRt, pushHead, append, applyEvent, sleep };
+diff --git a/functions/src/router.js b/functions/src/router.js
+index 2fa7cd9..c41f341 100644
+--- a/functions/src/router.js
++++ b/functions/src/router.js
+@@ -17,6 +17,8 @@ const meH = require('./handlers/me');
+ const asp = require('./handlers/aspirants');
+ const vox = require('./handlers/voices');
+ const polls = require('./handlers/polls');
++const res = require('./handlers/results');
++const resA = require('./handlers/resultsAdmin');
+ 
+ // auth: 'none' | 'user' (any signed-in) ; roles are enforced inside handlers; strict = check token revocation
+ const ROUTES = {
+@@ -73,10 +75,32 @@ const ROUTES = {
+   'POST /root/batch/quarantine': { h: members.quarantineBatch, auth: 'user', strict: true },
+   'POST /root/logs/errors': { h: rootH.listErrors, auth: 'user', strict: true },
+   'POST /root/logs/audit': { h: rootH.listAudit, auth: 'user', strict: true },
++  // ---- Results streaming (phase 3). Agents/tally: strict token check. Public GETs are read-only, edge-cached, partner-key aware.
++  'POST /results/home': { h: res.home, auth: 'user', strict: true },
++  'POST /results/photo': { h: res.photo, auth: 'user', strict: true, max: 1000 * 1024 },
++  'POST /results/claim': { h: res.claim, auth: 'user', strict: true },
++  'POST /admin/results/claim': { h: resA.claimAdmin, auth: 'user', strict: true },
++  'POST /root/results/limits': { h: resA.limits, auth: 'user', strict: true },
++  'POST /results/stage': { h: res.stage, auth: 'user', strict: true },
++  'POST /results/confirm': { h: res.confirm, auth: 'user', strict: true },
++  'POST /admin/results/form': { h: res.form, auth: 'user', strict: true },
++  'POST /admin/results/election': { h: resA.election, auth: 'user', strict: true },
++  'POST /admin/results/roster': { h: resA.roster, auth: 'user', strict: true },
++  'POST /admin/results/assign': { h: resA.assign, auth: 'user', strict: true },
++  'POST /root/results/ctl': { h: resA.ctl, auth: 'user', strict: true },
++  'POST /root/results/agent': { h: resA.agent, auth: 'user', strict: true },
++  'POST /root/results/verify': { h: resA.verify, auth: 'user', strict: true },
++  'POST /root/results/partner': { h: resA.partner, auth: 'user', strict: true },
++  'GET /public/results/index': { h: res.pubIndex, auth: 'none', open: true },
++  'GET /public/results/meta': { h: res.pubMeta, auth: 'none', open: true },
++  'GET /public/results/head': { h: res.pubHead, auth: 'none', open: true },
++  'GET /public/results/live': { h: res.pubLive, auth: 'none', open: true },
++  'GET /public/results/stations': { h: res.pubStations, auth: 'none', open: true },
++  'GET /public/results/ledger': { h: res.pubLedger, auth: 'none', open: true },
+   'POST /log/error': { h: clientError, auth: 'optional' }
+ };
+ // Reserved for later phases (see CONTRACT.md section 11): editor extras, polls, primaries results.
+-const LATER = [/^\/editor/, /^\/results/, /^\/stations/];
++const LATER = [/^\/editor/];
+ 
+ async function clientError(ctx, body) {
+   await enforce(`cerr:${ctx.ip}`, 20, 60);
+@@ -84,8 +108,8 @@ async function clientError(ctx, body) {
+   return { ok: true };
+ }
+ 
+-function send(res, status, body, cache, ref) {
+-  res.set({ 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': cache || 'no-store', ...(ref ? { 'X-Ref': ref } : {}) });
++function send(res, status, body, cache, ref, open) {
++  res.set({ ...(open ? { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Partner-Key', 'Access-Control-Expose-Headers': 'X-Ref', 'Vary': 'X-Partner-Key' } : {}), 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': cache || 'no-store', ...(ref ? { 'X-Ref': ref } : {}) });
+   res.status(status).send(JSON.stringify(body));
+ }
+ 
+@@ -94,16 +118,16 @@ async function handle(req, res) {
+   const path = req.path.replace(/^\/api/, '').replace(/\/+$/, '') || '/';
+   const key = `${req.method} ${path}`;
+   const t0 = Date.now();
+-  const ctx = { ref, route: key, ip: req.headers['cf-connecting-ip'] || req.ip || '', query: req.query || {}, user: null, flags: null };
++  const ctx = { ref, route: key, ip: req.headers['cf-connecting-ip'] || req.ip || '', query: req.query || {}, user: null, flags: null, pk: String(req.headers['x-partner-key'] || '').slice(0, 80), cache: null };
+   try {
+     if (process.env.FUNCTIONS_EMULATOR !== 'true' && process.env.EDGE_REQUIRED === 'true') {
+       const ek = secrets.EDGE_KEY.value();
+       if (ek && req.headers['x-edge-key'] !== ek) throw new AppError(403, 'EDGE_ONLY', 'Direct access is not allowed');
+     }
+-    if (req.method === 'OPTIONS') return res.status(204).end();
++    if (req.method === 'OPTIONS') { res.set({ 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Partner-Key', 'Access-Control-Max-Age': '600' }); return res.status(204).end(); }
+     const r = ROUTES[key];
+     if (!r) { if (LATER.some(rx => rx.test(path))) throw E.notImpl(path); throw E.notFound('Unknown route'); }
+-    if (req.rawBody && req.rawBody.length > 300 * 1024) throw new AppError(413, 'TOO_LARGE', 'Payload too large');
++    if (req.rawBody && req.rawBody.length > (r.max || 300 * 1024)) throw new AppError(413, 'TOO_LARGE', 'Payload too large');
+     ctx.flags = await getFlags();
+     ctx.user = await authenticate(req, { required: r.auth === 'user', strict: !!r.strict });
+     if (r.auth === 'user') { guard(ctx.flags, { feature: null, mutating: false, role: ctx.user.role }); if (ctx.flags.kill.signIn && ctx.user.role !== 'root') throw E.off('Sign-in'); }
+@@ -112,15 +136,15 @@ async function handle(req, res) {
+     // log state-changing calls (not the polled public reads or the client error beacon)
+     if (req.method !== 'GET' && !key.startsWith('POST /public/') && key !== 'POST /log/error') logLine('INFO', `${key} 200 ${Date.now() - t0}ms ref=${ref}`, { ref, route: key, status: 200, ms: Date.now() - t0, uid: ctx.user ? ctx.user.uid : null, result: out && out.status });
+     if (out && out.raw) { // binary (aspirant photo)
+-      res.set({ 'Content-Type': out.raw.type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': r.cache || 'no-store', 'Content-Security-Policy': "default-src 'none'" });
++      res.set({ 'Content-Type': out.raw.type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-store', 'Content-Security-Policy': "default-src 'none'" });
+       return res.status(200).send(out.raw.buf);
+     }
+-    return send(res, 200, out, r.cache, ref);
++    return send(res, 200, out, ctx.cache || r.cache, ref, r.open);
+   } catch (e) {
+     const err = e instanceof AppError ? e : Object.assign(new AppError(500, 'INTERNAL', 'Something went wrong'), { stack: e.stack, cause: e });
+     if (!(e instanceof AppError) || e.status >= 500) { console.error(ref, key, e); await logError(ctx, e instanceof AppError ? e : Object.assign(e, { status: 500 })); }
+     else if (key !== 'POST /log/error') logLine('WARNING', `${key} ${err.status} ${err.code} ref=${ref}`, { ref, route: key, status: err.status, code: err.code, msg: err.message, ms: Date.now() - t0, uid: ctx.user ? ctx.user.uid : null });  // 4xx used to leave no server log at all
+-    return send(res, err.status, { error: { code: err.code, message: err.status === 500 ? 'Something went wrong' : err.message, ref } }, null, ref);
++    return send(res, err.status, { error: { code: err.code, message: err.status === 500 ? 'Something went wrong' : err.message, ref } }, null, ref, (ROUTES[key] || {}).open);
+   }
+ }
+ module.exports = { handle, ROUTES };
+diff --git a/functions/src/shared/results.js b/functions/src/shared/results.js
+new file mode 100644
+index 0000000..440de6d
+--- /dev/null
++++ b/functions/src/shared/results.js
+@@ -0,0 +1,56 @@
++/* Results maths shared by browser and server: form validation, percentages, tally-vs-station diff.
++ * ONE source of truth: the agent's screen pre-checks with this code, the server re-checks with the same code. */
++(function (root, factory) {
++  const api = factory();
++  if (typeof module === 'object' && module.exports) module.exports = api;
++  else { root.DCPShared = root.DCPShared || {}; root.DCPShared.results = api; }
++})(typeof self !== 'undefined' ? self : this, function () {
++  const INT_MAX = 2000000;
++  class Bad extends Error { constructor(m, code) { super(m); this.bad = true; this.code = code || 'BAD_FORM'; } }
++  const isInt = n => Number.isInteger(n) && n >= 0 && n <= INT_MAX;
++  /** race: {cands:[{id}]}; input: {cast, rej, votes:{id:n}}; reg: registered voters of the unit. Returns the normalised form. */
++  function normForm(race, input, reg) {
++    if (!input || typeof input !== 'object') throw new Bad('Form is missing');
++    const cast = input.cast, rej = input.rej == null || input.rej === '' ? 0 : input.rej, v = input.votes || {};
++    if (!isInt(cast)) throw new Bad('Enter the total ballots cast as a whole number');
++    if (!isInt(rej)) throw new Bad('Rejected ballots must be a whole number');
++    const ids = race.cands.map(c => c.id);
++    for (const k of Object.keys(v)) if (!ids.includes(k)) throw new Bad('Unknown candidate');
++    const votes = {}; let valid = 0;
++    for (const id of ids) { if (!isInt(v[id])) throw new Bad('Enter votes for every candidate (0 if none)'); votes[id] = v[id]; valid += v[id]; }
++    if (!(reg >= 0)) throw new Bad('Registered voters unknown for this unit', 'NO_REG');
++    if (cast > reg) throw new Bad(`Total cast (${cast}) is more than registered voters (${reg})`, 'CAST_GT_REG');
++    if (valid + rej > cast) throw new Bad('Candidate votes plus rejected ballots are more than total cast', 'SUM_GT_CAST');
++    const flags = [];
++    if (valid + rej < cast) flags.push('UNBAL');                       // ballots unaccounted for
++    if (cast === 0) flags.push('EMPTY');
++    if (reg >= 20 && cast / reg > 0.95) flags.push('TURNOUT95');
++    if (valid >= 30 && Math.max(...Object.values(votes)) / valid > 0.98) flags.push('DOM98');
++    return { cast, rej, valid, votes, flags };
++  }
++  const q = (a, b) => (b > 0 ? Math.round(a * 10000) / (b * 10000) : null);
++  const r4 = x => (x == null ? null : Math.round(x * 10000) / 10000);
++  /** node: roll-up {n,reg,cast,rej,valid,v}; N: {n,reg} totals for the scope (all stations). Fractions, 4 dp. */
++  function stats(node, N, cands) {
++    node = node || {}; N = N || {};
++    const reg = node.reg || 0, cast = node.cast || 0, valid = node.valid || 0, regAll = N.reg || 0, v = node.v || {};
++    return {
++      n: node.n || 0, N: N.n || 0, reg, regAll, cast, rej: node.rej || 0, valid, turnout: r4(q(cast, reg)), turnoutAll: r4(q(cast, regAll)),
++      cands: cands.map(c => { const x = v[c.id] || 0; return { id: c.id, v: x, ofCast: r4(q(x, cast)), ofValid: r4(q(x, valid)), ofReg: r4(q(x, reg)), ofRegAll: r4(q(x, regAll)) }; })
++    };
++  }
++  /** Tally officer's numbers minus the station roll-up for the same scope (positive = tally is higher). */
++  function diff(tally, roll, cands) {
++    const r = roll || {}, rv = r.v || {}, tv = tally.v || {};
++    const d = { cast: (tally.cast || 0) - (r.cast || 0), rej: (tally.rej || 0) - (r.rej || 0), valid: (tally.valid || 0) - (r.valid || 0), v: {} };
++    let zero = !d.cast && !d.rej && !d.valid;
++    for (const c of cands) { d.v[c.id] = (tv[c.id] || 0) - (rv[c.id] || 0); if (d.v[c.id]) zero = false; }
++    d.match = zero; return d;
++  }
++  function leader(node, cands) {
++    const v = (node && node.v) || {}; let best = null;
++    for (const c of cands) if ((v[c.id] || 0) > ((best && v[best.id]) || 0)) best = c;
++    return best;
++  }
++  return { INT_MAX, Bad, isInt, normForm, stats, diff, leader };
++});
+diff --git a/functions/test/results.e2e.test.js b/functions/test/results.e2e.test.js
+new file mode 100644
+index 0000000..c02fd4d
+--- /dev/null
++++ b/functions/test/results.e2e.test.js
+@@ -0,0 +1,161 @@
++'use strict';
++/* Results through the real router: roles, blind double entry, immutability, roll-ups, freeze/deduct, tally diff, ledger verify, public gating. */
++const fake = require('./support/fake-firebase');
++process.env.ID_PEPPER = 'test-pepper'; process.env.DATA_KEYS = JSON.stringify({ current: 'k1', keys: { k1: Buffer.alloc(32, 7).toString('base64') } });
++process.env.RESULTS_MIN_WAIT_MS = '0';
++const test = require('node:test'), assert = require('node:assert/strict');
++const { handle } = require('../src/router'); const { invalidate } = require('../src/lib/flags');
++console.log = () => { }; console.warn = () => { }; console.error = () => { };
++
++async function call(token, path, body, method = 'POST', headers = {}) {
++  const [p, qs] = path.split('?'), out = { status: 0, body: null, h: {} };
++  const res = { set(h) { Object.assign(out.h, h); return res; }, status(s) { out.status = s; return res; }, send(b) { out.body = typeof b === 'string' ? JSON.parse(b) : b; return res; }, end() { return res; } };
++  await handle({ method, path: '/api' + p, query: Object.fromEntries(new URLSearchParams(qs || '')), headers: { ...(token ? { authorization: 'Bearer ' + token } : {}), ...headers }, body, ip: '1.1.1.1' }, res);
++  return out;
++}
++const ok = async (...a) => { const r = await call(...a); assert.equal(r.status, 200, `${a[1]} -> ${r.status} ${JSON.stringify(r.body)}`); return r.body; };
++const no = async (status, ...a) => { const r = await call(...a); assert.equal(r.status, status, `${a[1]} -> ${r.status} ${JSON.stringify(r.body)}`); return r.body; };
++const signIn = async (t, uid, email) => { fake.user(t, uid, email); await ok(t, '/auth/claim', {}); };
++const E = 'p27ke', U1 = { k: 's', st: 'ST001', sn: '05' }, U3 = { k: 's', st: 'ST003', sn: '01' };
++const form = (c1, c2, c3, rej = 2, reg = 600) => ({ cast: c1 + c2 + c3 + rej, rej, reg, votes: { c1, c2, c3 } });
++async function seal(tok, r, u, f) { const s = await ok(tok, '/results/stage', { e: E, r, u, f }); return ok(tok, '/results/confirm', { e: E, r, u, f, tok: s.tok }); }
++const rv = p => fake.read(p);
++
++test.before(async () => {
++  fake.user('root', 'r1', 'root@x.org', 'root'); fake.user('special', 's1', 'sp@x.org', 'special');
++  const rows = [{ st: 'ST001', n: 'Naivasha Primary A', w: '0836', reg: 600 }, { st: 'ST002', n: 'Naivasha Primary B', w: '0836', reg: 500 }, { st: 'ST003', n: 'Hells Gate Chief Camp', w: '0837', reg: 700 }, { st: 'ST004', n: 'Karagita Dispensary', w: '0837', reg: 400 }];
++  const cands = n => n.map((x, i) => ({ n: x, p: 'DCP', o: true }));
++  await ok('root', '/admin/results/election', { action: 'create', e: E, type: 'primary', name: 'DCP Primaries 2027', consts: ['168'], requirePhoto: false, races: { mp: { pos: 'MP Naivasha', lv: 'c', cd: '168', cands: cands(['Aisha', 'Brian', 'Cate']) }, mca36: { pos: 'MCA Biashara', lv: 'w', cd: '0836', cands: cands(['Dan', 'Eve', 'Fred']) } } });
++  await ok('special', '/admin/results/roster', { action: 'set', e: E, c: '168', rows });
++  await ok('special', '/admin/admins/add', { email: 'pa1@x.org', role: 'pagent', stations: [{ c: '168', st: 'ST001' }] });
++  await ok('special', '/admin/admins/add', { email: 'pa2@x.org', role: 'pagent', stations: [{ c: '168', st: 'ST003' }] });
++  await ok('special', '/admin/admins/add', { email: 'tl@x.org', role: 'tally', scopes: [{ lv: 'c', cd: '168' }] });
++  await signIn('pa1', 'up1', 'pa1@x.org'); await signIn('pa2', 'up2', 'pa2@x.org'); await signIn('tl', 'ut', 'tl@x.org');
++  await ok('root', '/admin/results/election', { action: 'open', e: E });
++  await ok('pa1', '/results/claim', { e: E, st: 'ST001', sn: '5' }); await ok('pa2', '/results/claim', { e: E, st: 'ST003', sn: '1' });   // D-day: each agent sets the stream they cover
++});
++
++test('only the right role, at the right station, can key; special/root cannot key at all', async () => {
++  const h = await ok('pa1', '/results/home', {}); assert.equal(h.elections[0].units.length, 1); assert.equal(h.elections[0].units[0].races.length, 2);
++  await no(403, 'pa1', '/results/stage', { e: E, r: 'mp', u: U3, f: form(1, 1, 1) });                    // someone else's centre
++  await no(403, 'pa1', '/results/stage', { e: E, r: 'mp', u: { ...U1, sn: '06' }, f: form(1, 1, 1) });   // a stream nobody claimed
++  await no(403, 'root', '/results/stage', { e: E, r: 'mp', u: U1, f: form(1, 1, 1) });                    // root cannot key numbers
++  await no(403, 'special', '/results/stage', { e: E, r: 'mp', u: U1, f: form(1, 1, 1) });
++  await no(403, 'tl', '/results/stage', { e: E, r: 'mp', u: U1, f: form(1, 1, 1) });                     // tally cannot key a station
++  await no(400, 'pa2', '/results/stage', { e: E, r: 'mca36', u: U3, f: form(1, 1, 1) });                  // ward race not held at that station
++  await no(400, 'pa1', '/results/stage', { e: E, r: 'mp', u: U1, f: { cast: 601, rej: 0, reg: 600, votes: { c1: 0, c2: 0, c3: 0 } } });   // more cast than registered
++  await no(401, null, '/results/stage', { e: E, r: 'mp', u: U1, f: form(1, 1, 1) });
++});
++
++test('blind double entry: mismatch is refused, match seals, sealed values can never change', async () => {
++  const f = form(300, 200, 50), s = await ok('pa1', '/results/stage', { e: E, r: 'mp', u: U1, f });
++  await no(409, 'pa1', '/results/confirm', { e: E, r: 'mp', u: U1, f: form(300, 200, 51), tok: s.tok });  // second entry differs
++  const forged = s.tok.split('.')[0] + '.' + 'a'.repeat(64); await no(400, 'pa1', '/results/confirm', { e: E, r: 'mp', u: U1, f, tok: forged });
++  const r1 = await ok('pa1', '/results/confirm', { e: E, r: 'mp', u: U1, f, tok: s.tok });
++  assert.equal(r1.seq, 1); assert.equal(rv('res/p27ke/d/mp/c/168/cast'), 552); assert.equal(rv('res/p27ke/d/mp/c/168/v/c1'), 300); assert.equal(rv('res/p27ke/d/mp/w/0836/n'), 1);
++  assert.equal(rv('res/p27ke/u/S-ST001_05/mp'), 1); assert.equal(rv('res/p27ke/head').seq, 1);
++  const s2 = await ok('pa1', '/results/stage', { e: E, r: 'mp', u: U1, f: form(1, 1, 1) });
++  await no(409, 'pa1', '/results/confirm', { e: E, r: 'mp', u: U1, f: form(1, 1, 1), tok: s2.tok });     // overwrite attempt
++  const again = await ok('pa1', '/results/confirm', { e: E, r: 'mp', u: U1, f, tok: s.tok }); assert.equal(again.dup, true);   // network retry is idempotent
++  assert.equal(rv('res/p27ke/d/mp/c/168/cast'), 552);
++});
++
++test('roll-ups across stations, wards and constituency; three mismatches lock the unit', async () => {
++  await seal('pa2', 'mp', U3, form(100, 400, 100, 10, 700));
++  assert.equal(rv('res/p27ke/d/mp/c/168/n'), 2); assert.equal(rv('res/p27ke/d/mp/c/168/reg'), 1300); assert.equal(rv('res/p27ke/d/mp/c/168/cast'), 552 + 610);
++  assert.equal(rv('res/p27ke/d/mp/w/0837/v/c2'), 400); assert.equal(rv('res/p27ke/d/mp/w/0836/v/c2'), 200);
++  const bad = n => ({ e: E, r: 'mca36', u: U1, f: form(n, 1, 1), tok: null });
++  for (let i = 0; i < 2; i++) { const s = await ok('pa1', '/results/stage', { ...bad(5), f: form(5, 1, 1) }); await no(409, 'pa1', '/results/confirm', { ...bad(6), tok: s.tok }); }
++  const s = await ok('pa1', '/results/stage', { ...bad(5), f: form(5, 1, 1) }); await no(423, 'pa1', '/results/confirm', { ...bad(6), tok: s.tok });
++  const s3 = await ok('pa1', '/results/stage', { ...bad(5), f: form(5, 1, 1) }); await no(423, 'pa1', '/results/confirm', { ...bad(5), tok: s3.tok });   // locked even for a correct entry
++  assert.equal(rv('res/p27ke/u/S-ST001_05/mca36'), 3);
++});
++
++test('root controls: only root; excluded values leave the totals but stay on the ledger; reopen allows a new version', async () => {
++  await no(403, 'special', '/root/results/ctl', { action: 'exclude', e: E, r: 'mp', u: U3, why: 'suspicious form' });
++  await no(400, 'root', '/root/results/ctl', { action: 'exclude', e: E, r: 'mp', u: U3, why: 'x' });
++  await ok('root', '/root/results/ctl', { action: 'exclude', e: E, r: 'mp', u: U3, why: 'suspicious form' });
++  assert.equal(rv('res/p27ke/d/mp/c/168/n'), 1); assert.equal(rv('res/p27ke/d/mp/c/168/cast'), 552); assert.equal(rv('res/p27ke/d/mp/s/ST003_01/x'), 1); assert.equal(rv('res/p27ke/u/S-ST003_01/mp'), 2);
++  await no(409, 'root', '/root/results/ctl', { action: 'exclude', e: E, r: 'mp', u: U3, why: 'again again' });
++  await no(409, 'pa2', '/results/confirm', { e: E, r: 'mp', u: U3, f: form(1, 1, 1), tok: (await ok('pa2', '/results/stage', { e: E, r: 'mp', u: U3, f: form(1, 1, 1) })).tok });   // exclusion does not unlock
++  await ok('root', '/root/results/ctl', { action: 'restore', e: E, r: 'mp', u: U3, why: 'checked the form' }); assert.equal(rv('res/p27ke/d/mp/c/168/cast'), 552 + 610);
++  await ok('root', '/root/results/ctl', { action: 'exclude', e: E, r: 'mp', u: U3, why: 'wrong form keyed' });
++  await ok('root', '/root/results/ctl', { action: 'reopen', e: E, r: 'mp', u: U3, why: 'agent to re-key' });
++  assert.equal(rv('res/p27ke/d/mp/s/ST003_01'), null); assert.equal(rv('res/p27ke/d/mp/c/168/cast'), 552);
++  const r = await seal('pa2', 'mp', U3, form(110, 390, 100, 10, 700)); assert.ok(r.seq > 4); assert.equal(rv('res/p27ke/d/mp/c/168/cast'), 552 + 610);
++});
++
++test('freeze + deduct removes that agent\'s numbers; unfreeze + restore brings them back', async () => {
++  await ok('root', '/root/results/agent', { action: 'freeze', email: 'pa2@x.org', why: 'lost phone', deduct: true });
++  assert.equal(rv('res/p27ke/d/mp/c/168/cast'), 552); assert.equal(rv('res/p27ke/d/mp/c/168/n'), 1);
++  await no(403, 'pa2', '/results/stage', { e: E, r: 'mp', u: U3, f: form(1, 1, 1) });
++  assert.equal((await ok('pa2', '/results/home', {})).frozen, true);
++  await no(403, 'special', '/root/results/agent', { action: 'freeze', email: 'pa1@x.org', why: 'no power' });
++  await ok('root', '/root/results/agent', { action: 'unfreeze', email: 'pa2@x.org', why: 'phone found', restore: true });
++  assert.equal(rv('res/p27ke/d/mp/c/168/cast'), 552 + 610);
++});
++
++test('tally officer: double entry, diff vs station roll-up, ward scope allowed, other scope refused', async () => {
++  const T = { k: 't', lv: 'c', cd: '168' };
++  await no(403, 'tl', '/results/stage', { e: E, r: 'mp', u: { k: 't', lv: 'c', cd: '167' }, f: form(1, 1, 1) });
++  await seal('tl', 'mp', T, { cast: 1170, rej: 12, votes: { c1: 410, c2: 590, c3: 158 } });
++  const live = await call(null, `/public/results/live?e=${E}&r=mp`, null, 'GET'); assert.equal(live.status, 503);   // hidden until root opens it (fail closed)
++  await no(503, null, `/public/results/ledger?e=${E}`, null, 'GET');
++  await ok('root', '/root/flags/set', { patch: { resultsPublicOn: true } }); invalidate();
++  const l = await ok(null, `/public/results/live?e=${E}&r=mp`, null, 'GET');
++  assert.equal(l.nodes.c['168'].n, 2); assert.equal(l.nodes.c['168'].cands[0].v, 410); assert.equal(l.nodes.c['168'].cands[0].ofCast, 0.3528);
++  assert.equal(l.tally.c['168'].diff.cast, 1170 - 1162); assert.equal(l.tally.c['168'].diff.match, false); assert.equal(l.tally.c['168'].partial, true);   // only 2 of 4 stations reported
++  assert.equal(l.nodes.w['0836'].cands[1].v, 200);
++  await ok('root', '/root/flags/set', { patch: { resultsPublicOn: false } }); invalidate();
++  await no(503, null, `/public/results/live?e=${E}&r=mp`, null, 'GET');
++  assert.equal((await ok('tl', `/public/results/live?e=${E}&r=mp`, null, 'GET')).nodes.c['168'].n, 2);   // staff screens still work
++  assert.ok((await ok('root', `/public/results/live?e=${E}&r=mp`, null, 'GET')).feed.length > 0);
++  await no(403, 'pa1', `/public/results/live?e=${E}&r=mp`, null, 'GET').catch(async () => no(503, 'pa1', `/public/results/live?e=${E}&r=mp`, null, 'GET'));   // a party agent is not staff for this
++  const p = await ok('root', '/root/results/partner', { action: 'create', name: 'Citizen TV' });
++  const viaKey = await call(null, `/public/results/head?e=${E}`, null, 'GET', { 'x-partner-key': p.key }); assert.equal(viaKey.status, 200); assert.ok(viaKey.body.seq > 0);
++  await ok('root', '/root/results/partner', { action: 'revoke', id: p.id });
++  await no(503, null, `/public/results/head?e=${E}`, null, 'GET', { 'x-partner-key': p.key });
++});
++
++test('D-day setup: several agents in one centre, each claims their own streams; caps and exclusivity', async () => {
++  await ok('special', '/admin/admins/add', { email: 'pa3@x.org', role: 'pagent', stations: [{ c: '168', st: 'ST001' }] }); await signIn('pa3', 'up3', 'pa3@x.org');
++  await no(409, 'pa3', '/results/claim', { e: E, st: 'ST001', sn: '05' });                        // already covered by pa1
++  await no(403, 'pa3', '/results/claim', { e: E, st: 'ST003', sn: '01' });                        // not posted to that centre
++  await no(400, 'pa3', '/results/claim', { e: E, st: 'ST001', sn: '../' });
++  await no(403, 'special', '/root/results/limits', { st: 'ST001', maxAgents: 2 });
++  await ok('root', '/root/results/limits', { st: 'ST001', maxAgents: 2 }); await ok('root', '/root/results/limits', { maxStreams: 2 });
++  await no(409, 'special', '/admin/admins/add', { email: 'pa4@x.org', role: 'pagent', stations: [{ c: '168', st: 'ST001' }] });   // centre already has 2 agents
++  await ok('pa3', '/results/claim', { e: E, st: 'ST001', sn: '06' }); await ok('pa3', '/results/claim', { e: E, st: 'ST001', sn: 'A' });
++  await no(409, 'pa3', '/results/claim', { e: E, st: 'ST001', sn: '07' });                        // max 2 streams per agent
++  const h = await ok('pa3', '/results/home', {}), c = h.elections[0].centres[0]; assert.deepEqual(c.claimed.map(x => x.sn + (x.mine ? '*' : '')).sort(), ['05', '06*', 'A*']);
++  await no(400, 'pa3', '/results/stage', { e: E, r: 'mp', u: { k: 's', st: 'ST001', sn: '06' }, f: form(1, 1, 1, 2, 601) });   // more registered than the centre has
++  await seal('pa3', 'mp', { k: 's', st: 'ST001', sn: '06' }, form(50, 40, 10, 0, 300));
++  assert.equal(rv('res/p27ke/d/mp/c/168/n'), 3); assert.equal(rv('res/p27ke/d/mp/c/168/reg'), 600 + 700 + 300); assert.equal(rv('res/p27ke/d/mp/w/0836/n'), 2);
++  await ok('pa3', '/results/claim', { e: E, st: 'ST001', sn: 'A', action: 'release' });             // unused stream can be released
++  await ok('pa3', '/results/claim', { e: E, st: 'ST001', sn: '07' });
++  await no(409, 'pa3', '/results/claim', { e: E, st: 'ST001', sn: '06', action: 'release' });      // sealed stream cannot be released
++  await ok('special', '/admin/results/claim', { e: E, st: 'ST001', sn: '07' });                    // staff can free a claim
++  await ok('root', '/root/results/ctl', { action: 'exclude', e: E, r: 'mp', u: { k: 's', st: 'ST001', sn: '06' }, why: 'test removal' });
++  assert.equal(rv('res/p27ke/d/mp/c/168/n'), 2);
++  await ok('root', '/root/results/ctl', { action: 'restore', e: E, r: 'mp', u: { k: 's', st: 'ST001', sn: '06' }, why: 'test restore' });
++});
++
++test('verify re-walks the chain, detects tampered roll-ups, repairs them; tampered ledger is reported', async () => {
++  let v = await ok('root', '/root/results/verify', { e: E }); assert.equal(v.chain.ok, true); assert.equal(v.chain.headOk, true); assert.equal(v.drift, 0);
++  fake.write('res/p27ke/d/mp/c/168/v/c1', 99999);                                    // someone edits a roll-up directly in the database
++  v = await ok('root', '/root/results/verify', { e: E }); assert.equal(v.drift, 1);
++  v = await ok('root', '/root/results/verify', { e: E, repair: true }); assert.equal(v.repaired, true);
++  v = await ok('root', '/root/results/verify', { e: E }); assert.equal(v.drift, 0);
++  const k = [...fake.fs.keys()].find(x => x.startsWith('ledger/') && fake.fs.get(x).c.k === 's'); fake.fs.get(k).c.f.votes.c1 += 1;   // and someone edits the ledger itself
++  v = await ok('root', '/root/results/verify', { e: E }); assert.equal(v.chain.ok, false); assert.equal(v.chain.why, 'HASH');
++  fake.fs.get(k).c.f.votes.c1 -= 1;
++});
++
++test('close and seal stop everything; election types stay separate', async () => {
++  await no(400, 'root', '/admin/results/election', { action: 'create', e: 'g27ke', type: 'primary', consts: ['168'], races: {} });   // id prefix must match type
++  await ok('root', '/admin/results/election', { action: 'close', e: E });
++  await no(409, 'pa1', '/results/confirm', { e: E, r: 'mca36', u: U1, f: form(5, 1, 1), tok: (await ok('pa1', '/results/stage', { e: E, r: 'mca36', u: U1, f: form(5, 1, 1) })).tok });
++  await ok('root', '/admin/results/election', { action: 'seal', e: E });
++  await no(409, 'root', '/root/results/ctl', { action: 'exclude', e: E, r: 'mp', u: U1, why: 'too late now' });
++  assert.equal(rv('res/p27ke/sealed').seq, rv('res/p27ke/head').seq);
++});
+diff --git a/functions/test/results.test.js b/functions/test/results.test.js
+new file mode 100644
+index 0000000..102f64b
+--- /dev/null
++++ b/functions/test/results.test.js
+@@ -0,0 +1,104 @@
++'use strict';
++const test = require('node:test'), assert = require('node:assert');
++const R = require('../src/shared/results'), C = require('../src/lib/results');
++const key = C.deriveKey('test-pepper');
++const race = { lv: 'c', cd: '168', cands: [{ id: 'c1' }, { id: 'c2' }, { id: 'c3' }] };
++
++test('form arithmetic: hard fails and flags', () => {
++  assert.throws(() => R.normForm(race, { cast: 301, votes: { c1: 1, c2: 1, c3: 1 } }, 300), e => e.code === 'CAST_GT_REG');
++  assert.throws(() => R.normForm(race, { cast: 10, votes: { c1: 9, c2: 2, c3: 0 } }, 300), e => e.code === 'SUM_GT_CAST');
++  assert.throws(() => R.normForm(race, { cast: 10, votes: { c1: 1, c2: 1 } }, 300), /every candidate/);
++  assert.throws(() => R.normForm(race, { cast: 10, votes: { c1: 1, c2: 1, c3: 1, zz: 1 } }, 300), /Unknown/);
++  assert.throws(() => R.normForm(race, { cast: -1, votes: { c1: 0, c2: 0, c3: 0 } }, 300));
++  assert.throws(() => R.normForm(race, { cast: 1.5, votes: { c1: 0, c2: 0, c3: 0 } }, 300));
++  const f = R.normForm(race, { cast: 100, rej: 2, votes: { c1: 60, c2: 30, c3: 0 } }, 120);
++  assert.deepEqual(f.flags, ['UNBAL']);
++  assert.ok(R.normForm(race, { cast: 99, votes: { c1: 99, c2: 0, c3: 0 } }, 100).flags.includes('DOM98'));
++});
++
++test('stats give percentages of registered, of cast and of valid', () => {
++  const s = R.stats({ n: 2, reg: 400, cast: 200, rej: 10, valid: 190, v: { c1: 100, c2: 60, c3: 30 } }, { n: 4, reg: 800 }, race.cands);
++  assert.equal(s.turnout, 0.5); assert.equal(s.turnoutAll, 0.25);
++  assert.equal(s.cands[0].ofCast, 0.5); assert.equal(s.cands[0].ofReg, 0.25); assert.equal(s.cands[0].ofRegAll, 0.125); assert.equal(s.cands[0].ofValid, 0.5263);
++  assert.equal(R.stats(null, null, race.cands).turnout, null);
++});
++
++test('tally diff vs station roll-up', () => {
++  const roll = { cast: 200, rej: 10, valid: 190, v: { c1: 100, c2: 60, c3: 30 } };
++  assert.ok(R.diff({ cast: 200, rej: 10, valid: 190, v: { c1: 100, c2: 60, c3: 30 } }, roll, race.cands).match);
++  const d = R.diff({ cast: 205, rej: 10, valid: 195, v: { c1: 105, c2: 60, c3: 30 } }, roll, race.cands);
++  assert.equal(d.match, false); assert.equal(d.v.c1, 5); assert.equal(d.cast, 5);
++});
++
++const mk = (seq, prev, c) => C.mkEntry(key, 'p27', seq, prev, { t: 1000 + seq, e: 'p27', ...c });
++function sealStation(st, w, votes, extra = {}) {
++  const f = R.normForm(race, { cast: votes.reduce((a, b) => a + b, 0) + 3, rej: 3, votes: { c1: votes[0], c2: votes[1], c3: votes[2] } }, 500);
++  return { k: 's', ty: 'primary', r: 'mp', rl: 'c', uk: `S-${st}_01`, st, sn: '01', w, cn: '168', reg: 500, v: 1, f: { cast: f.cast, rej: f.rej, valid: f.valid, votes: f.votes }, fl: f.flags, ph: null, by: 'x', ...extra };
++}
++function ledger() {
++  const es = []; let prev = C.genesis('p27');
++  for (const c of [sealStation('A1', '0836', [100, 50, 10]), sealStation('A2', '0836', [80, 90, 5]), sealStation('B1', '0837', [10, 20, 30]),
++    { k: 'x', ev: 'exclude', r: 'mp', uk: 'S-A2_01', why: 'bad agent' }, { k: 'x', ev: 'hold', r: 'mp', uk: 'S-Z9_01', why: 'check' },
++    { k: 't', ty: 'primary', r: 'mp', rl: 'c', uk: 'T-c-168', lv: 'c', cd: '168', reg: 1500, v: 1, f: { cast: 1, rej: 0, valid: 1, votes: { c1: 1, c2: 0, c3: 0 } }, fl: [], by: 't' }]) {
++    const en = mk(es.length + 1, prev, c); es.push(en); prev = en.hash;
++  }
++  return es;
++}
++
++test('ledger chain detects any edit, removal, reorder or forged signature', () => {
++  const es = ledger();
++  assert.deepEqual(C.verifyChain('p27', es, key), { ok: true, seq: 6, hash: es[5].hash });
++  const t1 = JSON.parse(JSON.stringify(es)); t1[0].c.f.votes.c1 = 101; assert.equal(C.verifyChain('p27', t1, key).why, 'HASH');
++  const t2 = es.filter((_, i) => i !== 1); assert.equal(C.verifyChain('p27', t2, key).why, 'GAP');
++  const t3 = JSON.parse(JSON.stringify(es)); t3[2].c.f.votes.c1 = 11; t3[2].hash = C.entryHash(t3[2].prev, t3[2].c); assert.ok(!C.verifyChain('p27', t3, key).ok);   // recomputed hash breaks the next link
++  const t4 = JSON.parse(JSON.stringify(es)); t4[5].c.f.cast = 9; t4[5].hash = C.entryHash(t4[5].prev, t4[5].c); assert.equal(C.verifyChain('p27', t4, key).why, 'SIG');   // tail forged by someone without the key
++  assert.ok(C.verifyChain('p27', t4).ok);   // a public verifier without the key still sees a consistent chain: the HMAC is the server-side defence
++});
++
++test('derived roll-ups: incremental deltas equal a rebuild from the ledger', () => {
++  const es = ledger(), live = {};
++  const put = ({ inc, set }) => { for (const [p, n] of Object.entries(inc)) live[p] = (live[p] || 0) + n; for (const [p, v] of Object.entries(set)) { if (v === null) { for (const k of Object.keys(live)) if (k.startsWith(p + '/')) delete live[k]; delete live[p]; } else live[p] = v; } };
++  const src = {};
++  for (const { c } of es) {
++    if (c.k === 's' || c.k === 't') { src[c.uk] = c; put(C.eventDelta('seal', c)); }
++    else if (c.ev === 'hold') put(C.eventDelta('hold', null, { e: 'p27', r: c.r, uk: c.uk }));
++    else put(C.eventDelta(c.ev, src[c.uk]));
++  }
++  for (const k of Object.keys(live)) if (live[k] === 0) delete live[k];
++  assert.deepEqual(C.compare(C.rebuild(es), live), []);
++  const want = C.rebuild(es);
++  assert.equal(want['res/p27/d/mp/c/168/cast'], 163 + 63);        // A1 + B1; excluded A2 deducted
++  assert.equal(want['res/p27/d/mp/c/168/n'], 2);                 // A1 + B1 counted, A2 excluded
++  assert.equal(want['res/p27/d/mp/w/0836/n'], 1);
++  assert.equal(want['res/p27/d/mp/s/A2_01/x'], 1);                  // excluded values stay visible to admins, flagged
++  assert.equal(want['res/p27/u/S-A2_01/mp'], 2); assert.equal(want['res/p27/u/S-Z9_01/mp'], 3);
++});
++
++test('exclude then restore returns roll-ups to exactly where they were; reopen clears the station', () => {
++  const c = sealStation('A1', '0836', [100, 50, 10]), net = {};
++  for (const d of [C.eventDelta('seal', c), C.eventDelta('exclude', c), C.eventDelta('restore', c), C.eventDelta('exclude', c)]) for (const [p, n] of Object.entries(d.inc)) net[p] = (net[p] || 0) + n;
++  assert.ok(Object.values(net).every(n => n === 0));
++  const es = []; let prev = C.genesis('p27');
++  for (const x of [c, { k: 'x', ev: 'exclude', r: 'mp', uk: 'S-A1_01', why: 'x' }, { k: 'x', ev: 'reopen', r: 'mp', uk: 'S-A1_01', why: 'x' }]) { const en = mk(es.length + 1, prev, x); es.push(en); prev = en.hash; }
++  assert.deepEqual(C.rebuild(es), {});
++});
++
++test('geography and scope rules', () => {
++  assert.equal(C.WARD['0836'], '168'); assert.equal(C.CONST['168'], '032');
++  assert.ok(C.stationInRace({ lv: 'w', cd: '0836' }, { w: '0836', c: '168' })); assert.ok(!C.stationInRace({ lv: 'w', cd: '0836' }, { w: '0837', c: '168' }));
++  assert.ok(C.stationInRace({ lv: 'k', cd: '032' }, { w: '0836', c: '168' })); assert.ok(C.stationInRace({ lv: 'n', cd: 'KE' }, { w: '0836', c: '168' }));
++  assert.ok(C.tallyAllowed(['c:168'], { lv: 'w', cd: '0840' })); assert.ok(!C.tallyAllowed(['c:167'], { lv: 'w', cd: '0840' })); assert.ok(!C.tallyAllowed(['w:0836'], { lv: 'c', cd: '168' }));
++  assert.ok(C.unitInRace({ lv: 'c', cd: '168' }, { k: 't', lv: 'w', cd: '0836' })); assert.ok(!C.unitInRace({ lv: 'w', cd: '0836' }, { k: 't', lv: 'c', cd: '168' }));
++  assert.ok(C.unitInRace({ lv: 'k', cd: '032' }, { k: 't', lv: 'c', cd: '168' }));
++  assert.equal(C.normUnit({ k: 's', st: '../x', sn: '1' }), null); assert.equal(C.normUnit({ k: 't', lv: 'x', cd: '168' }), null);
++  assert.equal(C.unitKey({ k: 't', lv: 'c', cd: '168' }), 'T-c-168');
++  assert.equal(C.unitKey(C.normUnit({ k: 's', st: 'KINAMBA', sn: '5' })), 'S-KINAMBA_05'); assert.equal(C.normUnit({ k: 's', st: 'KINAMBA', sn: '5/..' }), null); assert.equal(C.normSn('a'), 'A');
++});
++
++test('step token: signed, bound to its payload, not forgeable', () => {
++  const p = { u: 'u1', e: 'p27', r: 'mp', uk: 'S-A1_01', h: 'abc', iat: 5 }, tok = C.signStep(key, p);
++  assert.deepEqual(C.readStep(key, tok), p);
++  const [b, s] = tok.split('.'), forged = Buffer.from(JSON.stringify({ ...p, u: 'u2' })).toString('base64url') + '.' + s;
++  assert.equal(C.readStep(key, forged), null); assert.equal(C.readStep(key, b + '.' + 'a'.repeat(64)), null); assert.equal(C.readStep(C.deriveKey('other'), tok), null); assert.equal(C.readStep(key, 'junk'), null);
++  assert.notEqual(C.pseud(key, 'u1'), 'u1'); assert.equal(C.pseud(key, 'u1').length, 12);
++});
+diff --git a/functions/test/support/fake-firebase.js b/functions/test/support/fake-firebase.js
+index 3f7a6ed..7d61e40 100644
+--- a/functions/test/support/fake-firebase.js
++++ b/functions/test/support/fake-firebase.js
+@@ -23,13 +23,14 @@ function docRef(c, id) {
+ }
+ function query(c, filters = [], n = Infinity, sort = null, after = null) {
+   return {
+-    where: (f, op, v) => { if (op !== '==') throw new Error('only =='); return query(c, filters.concat([[f, v]]), n, sort, after); },
++    where: (f, op, v) => { if (!['==', '>', '<='].includes(op)) throw new Error('only ==, >, <='); return query(c, filters.concat([[f, v, op]]), n, sort, after); },
+     orderBy: (f, dir) => query(c, filters, n, typeof f === 'string' ? [f, dir === 'desc' ? -1 : 1] : sort, after),
+     startAfter: v => query(c, filters, n, sort, v),
+     limit: k => query(c, filters, k, sort, after),
+     get: async () => {
+-      let keys = [...fs.keys()].filter(k => k.startsWith(c + '/') && filters.every(([f, v]) => fs.get(k)[f] === v));
+-      if (sort) { const [f, d] = sort, val = k => fs.get(k)[f]; keys.sort((x, y) => (val(x) > val(y) ? d : val(x) < val(y) ? -d : 0)); if (after != null) keys = keys.filter(k => (val(k) - after) * d > 0); }
++      const gv = (k, f) => (f === '__name__' ? k.slice(c.length + 1) : f.split('.').reduce((o, x) => (o == null ? o : o[x]), fs.get(k)));
++      let keys = [...fs.keys()].filter(k => k.startsWith(c + '/') && filters.every(([f, v, op]) => (op === '>' ? gv(k, f) > v : op === '<=' ? gv(k, f) <= v : gv(k, f) === v)));
++      if (sort) { const [f, d] = sort, val = k => gv(k, f); keys.sort((x, y) => (val(x) > val(y) ? d : val(x) < val(y) ? -d : 0)); if (after != null) keys = keys.filter(k => (val(k) - after) * d > 0); }
+       const docs = keys.slice(0, n).map(k => snap(docRef(c, k.slice(c.length + 1))));
+       return { docs, size: docs.length };
+     }
+diff --git a/scripts/import-stations.js b/scripts/import-stations.js
+new file mode 100644
+index 0000000..769aa36
+--- /dev/null
++++ b/scripts/import-stations.js
+@@ -0,0 +1,23 @@
++#!/usr/bin/env node
++'use strict';
++/* Normalise an IEBC polling-station register extract into the roster CSV the control room accepts.
++ *   node scripts/import-stations.js iebc-naivasha.csv 168 > roster-168.csv
++ * Input needs a header row containing: ward (name or code), station name, registered voters, and optionally a station code.
++ * Ward names are matched to the DCP ward codes; anything unmatched is reported on stderr and NOT guessed. */
++const fs = require('fs');
++const C = require('../functions/src/lib/results');
++const [file, cons] = process.argv.slice(2);
++if (!file || !C.CONST[cons]) { console.error('usage: import-stations.js <file.csv> <constituency-code e.g. 168>'); process.exit(1); }
++const split = l => { const o = []; let c = '', q = false; for (const ch of l) { if (ch === '"') q = !q; else if (ch === ',' && !q) { o.push(c.trim()); c = ''; } else c += ch; } o.push(c.trim()); return o; };
++const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean), head = split(lines[0]).map(h => h.toLowerCase());
++const col = re => head.findIndex(h => re.test(h)), iW = col(/ward/), iN = col(/station|centre|center|name/), iR = col(/regist|voters|total/), iC = col(/code|id/), iS = col(/stream/);
++if (iW < 0 || iN < 0 || iR < 0) { console.error('Could not find ward / station name / registered columns in:', head.join(' | ')); process.exit(1); }
++const norm = s => s.toLowerCase().replace(/[^a-z]/g, ''), byName = {}; for (const w of C.CONST_WARDS[cons]) byName[norm(C.WARD_NAME[w])] = w;
++const seen = new Set(), out = ['station_id,station_name,ward_code,registered']; let bad = 0, n = 0; const tot = {};
++for (const l of lines.slice(1)) {
++  const a = split(l), wr = a[iW], w = C.CONST_WARDS[cons].includes(wr) ? wr : byName[norm(wr || '')], reg = parseInt(String(a[iR]).replace(/[, ]/g, ''), 10), name = (a[iN] || '').replace(/,/g, ' ');
++  let id = iC >= 0 && /^[A-Za-z0-9_-]{3,24}$/.test(a[iC] || '') ? a[iC] : `${w || 'XXXX'}-${String(++n).padStart(3, '0')}`;
++  if (!w || !(reg > 0) || !name || seen.has(id)) { bad++; console.error('SKIPPED (not guessed):', l); continue; }
++  seen.add(id); tot[w] = (tot[w] || 0) + reg; out.push([id, name, w, reg, iS >= 0 ? (parseInt(a[iS], 10) || '') : ''].join(','));
++}
++console.log(out.join('\n')); console.error(`${out.length - 1} stations OK, ${bad} skipped. Registered per ward:`, Object.fromEntries(Object.entries(tot).map(([w, r]) => [C.WARD_NAME[w], r])));
+diff --git a/shared/results.js b/shared/results.js
+new file mode 100644
+index 0000000..440de6d
+--- /dev/null
++++ b/shared/results.js
+@@ -0,0 +1,56 @@
++/* Results maths shared by browser and server: form validation, percentages, tally-vs-station diff.
++ * ONE source of truth: the agent's screen pre-checks with this code, the server re-checks with the same code. */
++(function (root, factory) {
++  const api = factory();
++  if (typeof module === 'object' && module.exports) module.exports = api;
++  else { root.DCPShared = root.DCPShared || {}; root.DCPShared.results = api; }
++})(typeof self !== 'undefined' ? self : this, function () {
++  const INT_MAX = 2000000;
++  class Bad extends Error { constructor(m, code) { super(m); this.bad = true; this.code = code || 'BAD_FORM'; } }
++  const isInt = n => Number.isInteger(n) && n >= 0 && n <= INT_MAX;
++  /** race: {cands:[{id}]}; input: {cast, rej, votes:{id:n}}; reg: registered voters of the unit. Returns the normalised form. */
++  function normForm(race, input, reg) {
++    if (!input || typeof input !== 'object') throw new Bad('Form is missing');
++    const cast = input.cast, rej = input.rej == null || input.rej === '' ? 0 : input.rej, v = input.votes || {};
++    if (!isInt(cast)) throw new Bad('Enter the total ballots cast as a whole number');
++    if (!isInt(rej)) throw new Bad('Rejected ballots must be a whole number');
++    const ids = race.cands.map(c => c.id);
++    for (const k of Object.keys(v)) if (!ids.includes(k)) throw new Bad('Unknown candidate');
++    const votes = {}; let valid = 0;
++    for (const id of ids) { if (!isInt(v[id])) throw new Bad('Enter votes for every candidate (0 if none)'); votes[id] = v[id]; valid += v[id]; }
++    if (!(reg >= 0)) throw new Bad('Registered voters unknown for this unit', 'NO_REG');
++    if (cast > reg) throw new Bad(`Total cast (${cast}) is more than registered voters (${reg})`, 'CAST_GT_REG');
++    if (valid + rej > cast) throw new Bad('Candidate votes plus rejected ballots are more than total cast', 'SUM_GT_CAST');
++    const flags = [];
++    if (valid + rej < cast) flags.push('UNBAL');                       // ballots unaccounted for
++    if (cast === 0) flags.push('EMPTY');
++    if (reg >= 20 && cast / reg > 0.95) flags.push('TURNOUT95');
++    if (valid >= 30 && Math.max(...Object.values(votes)) / valid > 0.98) flags.push('DOM98');
++    return { cast, rej, valid, votes, flags };
++  }
++  const q = (a, b) => (b > 0 ? Math.round(a * 10000) / (b * 10000) : null);
++  const r4 = x => (x == null ? null : Math.round(x * 10000) / 10000);
++  /** node: roll-up {n,reg,cast,rej,valid,v}; N: {n,reg} totals for the scope (all stations). Fractions, 4 dp. */
++  function stats(node, N, cands) {
++    node = node || {}; N = N || {};
++    const reg = node.reg || 0, cast = node.cast || 0, valid = node.valid || 0, regAll = N.reg || 0, v = node.v || {};
++    return {
++      n: node.n || 0, N: N.n || 0, reg, regAll, cast, rej: node.rej || 0, valid, turnout: r4(q(cast, reg)), turnoutAll: r4(q(cast, regAll)),
++      cands: cands.map(c => { const x = v[c.id] || 0; return { id: c.id, v: x, ofCast: r4(q(x, cast)), ofValid: r4(q(x, valid)), ofReg: r4(q(x, reg)), ofRegAll: r4(q(x, regAll)) }; })
++    };
++  }
++  /** Tally officer's numbers minus the station roll-up for the same scope (positive = tally is higher). */
++  function diff(tally, roll, cands) {
++    const r = roll || {}, rv = r.v || {}, tv = tally.v || {};
++    const d = { cast: (tally.cast || 0) - (r.cast || 0), rej: (tally.rej || 0) - (r.rej || 0), valid: (tally.valid || 0) - (r.valid || 0), v: {} };
++    let zero = !d.cast && !d.rej && !d.valid;
++    for (const c of cands) { d.v[c.id] = (tv[c.id] || 0) - (rv[c.id] || 0); if (d.v[c.id]) zero = false; }
++    d.match = zero; return d;
++  }
++  function leader(node, cands) {
++    const v = (node && node.v) || {}; let best = null;
++    for (const c of cands) if ((v[c.id] || 0) > ((best && v[best.id]) || 0)) best = c;
++    return best;
++  }
++  return { INT_MAX, Bad, isInt, normForm, stats, diff, leader };
++});
+diff --git a/web/public/css/app.css b/web/public/css/app.css
+index 490571d..0aeb681 100644
+--- a/web/public/css/app.css
++++ b/web/public/css/app.css
+@@ -96,3 +96,8 @@ textarea{resize:vertical;min-height:84px}
+ a.acard{display:flex;gap:12px;align-items:center;color:var(--ink)}a.acard:hover{border-color:var(--g)}
+ 
+ .opt{display:flex;gap:10px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-radius:12px;margin:6px 0;cursor:pointer}.opt input{width:auto;margin:0}.opt.on{border-color:var(--g);background:#39ff6a14}.opt .av{width:34px;height:34px;border-radius:50%;object-fit:cover}
++/* ---- results ---- */
++.rchip{display:inline-block;padding:2px 8px;border-radius:99px;font-size:.78rem;font-weight:700;background:#eee;color:#333}.rchip.ok{background:#d9f7e3;color:#0a6b2e}.rchip.bad{background:#fde1e1;color:#a11}.rchip.warn{background:#fff1cf;color:#8a5a00}
++.rin{width:100%;font-size:1.6rem;padding:10px;text-align:right;border:2px solid #ccd;border-radius:10px}.rin.own{border-color:var(--g,#0a7)}.rrow{display:grid;grid-template-columns:1fr 9rem;gap:10px;align-items:center;margin:8px 0}
++.rbar{height:1.1vw;min-height:10px;background:#e8eaee;border-radius:99px;overflow:hidden}.rbar>i{display:block;height:100%;background:#8aa;border-radius:99px;transition:width .8s}.rbar.own>i{background:var(--g,#0a7)}
++.rtv{display:grid;grid-template-columns:1.2fr 1fr;gap:1.2vw;padding:0 1.5vw}.rtv .cn{font-size:2.2vw;font-weight:800}.rtv .pc{font-size:3.2vw;font-weight:900}.rtv small{font-size:1.1vw;color:var(--mut,#667)}
+diff --git a/web/public/index.html b/web/public/index.html
+index 0a18371..1f01376 100644
+--- a/web/public/index.html
++++ b/web/public/index.html
+@@ -19,6 +19,7 @@
+ <script src="js/shared/points.js"></script>
+ <script src="js/shared/aspirant.js"></script>
+ <script src="js/shared/poll.js"></script>
++<script src="js/shared/results.js"></script>
+ <script src="js/config.js"></script>
+ <script src="js/core.js"></script>
+ <script src="js/outbox.js"></script>
+@@ -33,6 +34,7 @@
+ <script src="js/ui-aspirants.js"></script>
+ <script src="js/ui-voices.js"></script>
+ <script src="js/ui-polls.js"></script>
++<script src="js/ui-results.js"></script>
+ <script src="js/app.js"></script>
+ </body>
+ </html>
+diff --git a/web/public/js/adapters/firebase.js b/web/public/js/adapters/firebase.js
+index 4bff99a..e16fd7c 100644
+--- a/web/public/js/adapters/firebase.js
++++ b/web/public/js/adapters/firebase.js
+@@ -197,6 +197,8 @@
+     async pollRecount(pid) { return api('/root/polls/recount', { pid }, { retries: 0 }); },
+     async setAdminStatus(email, status) { await api('/admin/admins/status', { email, status }); return B.listAdmins(); },
+     async addVillage(wardCode, name) { await api('/admin/geo/add-village', { wardCode, name }); D.geo.addVillage(wardCode, name); },
++    rapi: (p, b, o) => api(p, b, o),   // results module: raw API access (POST by default; {method:'GET', auth:false} for public)
++    async watch(path, cb) { const f = await sdk(); if (!f.rtdb) return () => { }; return f.db.onValue(f.db.ref(f.rtdb, path), s => cb(s.val()), e => D.warn('rtdb', 'watch denied ' + path, e && e.code)); },
+     async logs() { const [a, e] = await Promise.all([api('/root/logs/audit', {}), api('/root/logs/errors', {})]); return { audit: a.rows.map(r => ({ t: r.t, role: r.role, action: r.action, target: r.target })), errors: e.rows.map(r => ({ t: r.t, ref: r.ref, role: r.role, route: r.route, message: r.msg })) }; },
+     logError(e) { try { fetch(C.apiBase + '/log/error', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...e, ua: navigator.userAgent, ver: C.version }), keepalive: true }); } catch (x) { /* ignore */ } },
+     award() { }, hasMe: () => true, sim() { }
+diff --git a/web/public/js/core.js b/web/public/js/core.js
+index 02f55de..00e9391 100644
+--- a/web/public/js/core.js
++++ b/web/public/js/core.js
+@@ -40,13 +40,13 @@
+ 
+   /* capabilities by role (UI gating only: the server enforces the same matrix) */
+   const CAPS = {
+-    root: ['dash', 'register', 'import', 'members', 'export', 'flags', 'admins', 'logs', 'brand', 'scope', 'sim', 'quarantine', 'village', 'aspirants', 'polls'],
+-    special: ['dash', 'register', 'import', 'members', 'admins', 'village', 'aspirants', 'polls'],
+-    candidate: ['dash', 'aspirants'], agent: ['dash'], member: [], visitor: []
++    root: ['results', 'dash', 'register', 'import', 'members', 'export', 'flags', 'admins', 'logs', 'brand', 'scope', 'sim', 'quarantine', 'village', 'aspirants', 'polls'],
++    special: ['results', 'dash', 'register', 'import', 'members', 'admins', 'village', 'aspirants', 'polls'],
++    candidate: ['dash', 'aspirants'], agent: ['dash'], pagent: ['results'], tally: ['results'], member: [], visitor: []
+   };
+   D.role = () => (D.state.session ? D.state.session.role : 'visitor');
+   D.can = c => (CAPS[D.role()] || []).includes(c);
+-  D.isAdmin = () => ['root', 'special', 'candidate', 'agent'].includes(D.role());
++  D.isAdmin = () => ['root', 'special', 'candidate', 'agent', 'pagent', 'tally'].includes(D.role());
+ 
+   /* actions: <button data-act="name" data-x="..."> */
+   D.actions = {};
+diff --git a/web/public/js/shared/results.js b/web/public/js/shared/results.js
+new file mode 100644
+index 0000000..440de6d
+--- /dev/null
++++ b/web/public/js/shared/results.js
+@@ -0,0 +1,56 @@
++/* Results maths shared by browser and server: form validation, percentages, tally-vs-station diff.
++ * ONE source of truth: the agent's screen pre-checks with this code, the server re-checks with the same code. */
++(function (root, factory) {
++  const api = factory();
++  if (typeof module === 'object' && module.exports) module.exports = api;
++  else { root.DCPShared = root.DCPShared || {}; root.DCPShared.results = api; }
++})(typeof self !== 'undefined' ? self : this, function () {
++  const INT_MAX = 2000000;
++  class Bad extends Error { constructor(m, code) { super(m); this.bad = true; this.code = code || 'BAD_FORM'; } }
++  const isInt = n => Number.isInteger(n) && n >= 0 && n <= INT_MAX;
++  /** race: {cands:[{id}]}; input: {cast, rej, votes:{id:n}}; reg: registered voters of the unit. Returns the normalised form. */
++  function normForm(race, input, reg) {
++    if (!input || typeof input !== 'object') throw new Bad('Form is missing');
++    const cast = input.cast, rej = input.rej == null || input.rej === '' ? 0 : input.rej, v = input.votes || {};
++    if (!isInt(cast)) throw new Bad('Enter the total ballots cast as a whole number');
++    if (!isInt(rej)) throw new Bad('Rejected ballots must be a whole number');
++    const ids = race.cands.map(c => c.id);
++    for (const k of Object.keys(v)) if (!ids.includes(k)) throw new Bad('Unknown candidate');
++    const votes = {}; let valid = 0;
++    for (const id of ids) { if (!isInt(v[id])) throw new Bad('Enter votes for every candidate (0 if none)'); votes[id] = v[id]; valid += v[id]; }
++    if (!(reg >= 0)) throw new Bad('Registered voters unknown for this unit', 'NO_REG');
++    if (cast > reg) throw new Bad(`Total cast (${cast}) is more than registered voters (${reg})`, 'CAST_GT_REG');
++    if (valid + rej > cast) throw new Bad('Candidate votes plus rejected ballots are more than total cast', 'SUM_GT_CAST');
++    const flags = [];
++    if (valid + rej < cast) flags.push('UNBAL');                       // ballots unaccounted for
++    if (cast === 0) flags.push('EMPTY');
++    if (reg >= 20 && cast / reg > 0.95) flags.push('TURNOUT95');
++    if (valid >= 30 && Math.max(...Object.values(votes)) / valid > 0.98) flags.push('DOM98');
++    return { cast, rej, valid, votes, flags };
++  }
++  const q = (a, b) => (b > 0 ? Math.round(a * 10000) / (b * 10000) : null);
++  const r4 = x => (x == null ? null : Math.round(x * 10000) / 10000);
++  /** node: roll-up {n,reg,cast,rej,valid,v}; N: {n,reg} totals for the scope (all stations). Fractions, 4 dp. */
++  function stats(node, N, cands) {
++    node = node || {}; N = N || {};
++    const reg = node.reg || 0, cast = node.cast || 0, valid = node.valid || 0, regAll = N.reg || 0, v = node.v || {};
++    return {
++      n: node.n || 0, N: N.n || 0, reg, regAll, cast, rej: node.rej || 0, valid, turnout: r4(q(cast, reg)), turnoutAll: r4(q(cast, regAll)),
++      cands: cands.map(c => { const x = v[c.id] || 0; return { id: c.id, v: x, ofCast: r4(q(x, cast)), ofValid: r4(q(x, valid)), ofReg: r4(q(x, reg)), ofRegAll: r4(q(x, regAll)) }; })
++    };
++  }
++  /** Tally officer's numbers minus the station roll-up for the same scope (positive = tally is higher). */
++  function diff(tally, roll, cands) {
++    const r = roll || {}, rv = r.v || {}, tv = tally.v || {};
++    const d = { cast: (tally.cast || 0) - (r.cast || 0), rej: (tally.rej || 0) - (r.rej || 0), valid: (tally.valid || 0) - (r.valid || 0), v: {} };
++    let zero = !d.cast && !d.rej && !d.valid;
++    for (const c of cands) { d.v[c.id] = (tv[c.id] || 0) - (rv[c.id] || 0); if (d.v[c.id]) zero = false; }
++    d.match = zero; return d;
++  }
++  function leader(node, cands) {
++    const v = (node && node.v) || {}; let best = null;
++    for (const c of cands) if ((v[c.id] || 0) > ((best && v[best.id]) || 0)) best = c;
++    return best;
++  }
++  return { INT_MAX, Bad, isInt, normForm, stats, diff, leader };
++});
+diff --git a/web/public/js/ui-admin.js b/web/public/js/ui-admin.js
+index 7d6383a..2012cf1 100644
+--- a/web/public/js/ui-admin.js
++++ b/web/public/js/ui-admin.js
+@@ -4,7 +4,7 @@
+   const shown = {};
+   const num = (key, val, cls) => `<b class="${cls || ''}" data-cu="${key}" data-to="${val}" data-v="${shown[key] || 0}">${fmt(shown[key] || 0)}</b>`;
+   const animate = root => $$('[data-cu]', root).forEach(el => { const to = +el.dataset.to; shown[el.dataset.cu] = to; D.countUp(el, to); });
+-  const nav = () => `<div class="row mt mb">${D.can('register') ? '<a class="btn pri" href="#/admin/register">✍️ Register members</a><a class="btn" href="#/admin/import">📥 Import Excel/CSV</a>' : ''}${D.can('members') ? '<a class="btn" href="#/admin/members">👥 Members</a>' : ''}${D.can('aspirants') ? '<a class="btn" href="#/admin/aspirants">🎤 Aspirants</a>' : ''}${D.can('polls') ? '<a class="btn" href="#/admin/polls">📊 Polls</a>' : ''}${D.can('admins') ? '<a class="btn" href="#/admin/team">🧑‍🤝‍🧑 Team</a>' : ''}<a class="btn" href="#/tv" target="_blank" rel="noopener">📺 Big screen</a>${D.can('flags') ? '<a class="btn" href="#/admin/root">🛡️ Root console</a>' : ''}<a class="btn" href="#/admin/next">🧭 Coming next</a></div>`;
++  const nav = () => `<div class="row mt mb">${D.can('register') ? '<a class="btn pri" href="#/admin/register">✍️ Register members</a><a class="btn" href="#/admin/import">📥 Import Excel/CSV</a>' : ''}${D.can('members') ? '<a class="btn" href="#/admin/members">👥 Members</a>' : ''}${D.can('aspirants') ? '<a class="btn" href="#/admin/aspirants">🎤 Aspirants</a>' : ''}${D.can('results') ? '<a class="btn" href="#/results">🗳️ Results</a>' : ''}${D.can('polls') ? '<a class="btn" href="#/admin/polls">📊 Polls</a>' : ''}${D.can('admins') ? '<a class="btn" href="#/admin/team">🧑‍🤝‍🧑 Team</a>' : ''}<a class="btn" href="#/tv" target="_blank" rel="noopener">📺 Big screen</a>${D.can('flags') ? '<a class="btn" href="#/admin/root">🛡️ Root console</a>' : ''}<a class="btn" href="#/admin/next">🧭 Coming next</a></div>`;
+   D.adminNav = nav;
+ 
+   /* ---------------- Dashboard ---------------- */
+diff --git a/web/public/js/ui-results.js b/web/public/js/ui-results.js
+new file mode 100644
+index 0000000..5a67f75
+--- /dev/null
++++ b/web/public/js/ui-results.js
+@@ -0,0 +1,165 @@
++/* Results streaming UI: party agent / tally entry (blind double entry), root control room, live big screen. Live mode only. */
++(function () {
++  const D = window.DCP, $ = D.$, esc = D.esc, fmt = D.fmt, RS = window.DCPShared.results;
++  const api = (p, b, o) => (D.backend.rapi ? D.backend.rapi(p, b, o) : Promise.reject(new Error('Results need the live backend (not the demo)')));
++  const P = v => (v == null ? '–' : (v * 100).toFixed(1) + '%');
++  const uStr = u => (u.k === 's' ? 's:' + u.st : `t:${u.lv}:${u.cd}`);
++  const uObj = s => { const a = s.split(':'); return a[0] === 's' ? { k: 's', st: a[1] } : { k: 't', lv: a[1], cd: a[2] }; };
++  const STAT = { 0: ['Not keyed', ''], 1: ['Sealed ✓', 'ok'], 2: ['Excluded', 'bad'], 3: ['On hold', 'bad'] };
++  const chip = (t, c) => `<span class="rchip ${c || ''}">${esc(t)}</span>`;
++  const wardName = c => ((D.geo && D.geo.ward(c)) || {}).name || c;
++  const err = x => D.toast(x && x.message ? x.message : 'Failed');
++  const val = id => ($('#' + id) || {}).value || '';
++  const once = path => new Promise(res => { let un; Promise.resolve(D.backend.watch(path, v => { res(v); try { un && un(); } catch (e) { /* ignore */ } })).then(u => { un = u; }); });
++  const tyBadge = t => chip(t === 'primary' ? 'PARTY PRIMARY' : 'GENERAL ELECTION', t === 'primary' ? 'warn' : 'ok');
++  let H = null;
++
++  /* ================= agent / tally home ================= */
++  D.view('/results', {
++    render() { const g = D.needAdmin('results'); if (g) return g; if (['root', 'special'].includes(D.role())) return `<h2 style="margin-top:16px">Results</h2>${D.adminNav()}<div class="row"><a class="btn pri" href="#/results/root">Control room</a><a class="btn" href="#/tv/results?e=">Big screen</a></div><div class="note mt">Root and special admins do not key numbers: only party agents and tally officers do.</div>`; return `<h2 style="margin-top:16px">Results</h2>${D.flagBanner()}<div id="rh" class="mt"><div class="card c mut">Loading…</div></div>`; },
++    async mount() {
++      if (['root', 'special'].includes(D.role())) return;
++      try { H = await api('/results/home', {}); } catch (e) { $('#rh').innerHTML = `<div class="note r">${esc(e.message)}</div>`; return; }
++      if (H.frozen) { $('#rh').innerHTML = '<div class="note r"><b>Your account is frozen by HQ.</b> Contact your supervisor.</div>'; return; }
++      $('#rh').innerHTML = H.elections.length ? H.elections.map(el => `<div class="card mb"><h3>${esc(el.name)} ${tyBadge(el.ty)} ${el.st === 'closed' ? chip('CLOSED', 'bad') : ''}</h3>${(el.centres || []).map(c => `<div class="note mt"><b>Set my station</b>: ${esc(c.name)}${c.ns ? ' · streams 01–' + String(c.ns).padStart(2, '0') : ''}<div class="row mt"><input id="cl_${esc(c.st)}" placeholder="stream no. e.g. 05" style="width:11rem" inputmode="text"><button class="btn xs pri" data-act="rsClaim" data-e="${el.e}" data-st="${esc(c.st)}">Cover this stream</button></div><div class="mut mt">${c.claimed.length ? c.claimed.map(x => x.mine ? `<span class="rchip ok">${esc(x.sn)} (mine) <a href="#" data-act="rsUnclaim" data-e="${el.e}" data-st="${esc(c.st)}" data-sn="${esc(x.sn)}">✕</a></span>` : `<span class="rchip">${esc(x.sn)} taken</span>`).join(' ') : 'No streams covered yet.'}</div></div>`).join('')}${el.units.map(u => `<div class="mt"><b>${esc(u.label)}</b> <span class="mut">registered ${fmt(u.reg)}</span>${u.races.map(r => `<div class="rank" style="grid-template-columns:1fr auto auto"><span>${esc(r.pos)}</span>${chip(...STAT[r.s || 0])}${r.s || el.st !== 'open' ? '' : `<a class="btn xs pri" href="#/results/enter?e=${el.e}&r=${r.r}&u=${encodeURIComponent(uStr(u.u))}">Enter</a>`}</div>`).join('')}</div>`).join('')}</div>`).join('') : '<div class="note">No election is open for you right now.</div>';
++    }
++  });
++
++  D.act('rsClaim', el => run(async () => { await api('/results/claim', { e: el.dataset.e, st: el.dataset.st, sn: val('cl_' + el.dataset.st) }); H = null; D.render(); }, 'Stream set'));
++  D.act('rsUnclaim', el => run(async () => { await api('/results/claim', { e: el.dataset.e, st: el.dataset.st, sn: el.dataset.sn, action: 'release' }); H = null; D.render(); }));
++
++  /* ================= entry: photo -> entry 1 -> blind entry 2 -> seal ================= */
++  let X = null;
++  async function compress(file) {
++    const bmp = await createImageBitmap(file); let sc = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
++    for (let q = 0.8, i = 0; i < 8; i++, q = Math.max(0.4, q - 0.07), sc *= 0.9) { const c = document.createElement('canvas'); c.width = Math.round(bmp.width * sc); c.height = Math.round(bmp.height * sc); c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); const d = c.toDataURL('image/jpeg', q); if (d.length * 0.75 < 600 * 1024) return d; }
++    throw new Error('Photo too large: step back a little and retake');
++  }
++  const readForm = () => { const n = id => { const v = val(id).trim(); return v === '' ? NaN : Number(v); }; const votes = {}; X.race.cands.forEach(c => { votes[c.id] = n('v_' + c.id); }); const f = { cast: n('f_cast'), rej: val('f_rej').trim() === '' ? 0 : n('f_rej'), votes }; if (X.u.k === 's') f.reg = n('f_reg'); return f; };
++  function sumHTML() {
++    const f = readForm(), vs = Object.values(f.votes), valid = vs.reduce((a, b) => a + (b || 0), 0), un = (f.cast || 0) - valid - (f.rej || 0);
++    return `<div class="note ${un < 0 || f.cast > (f.reg || X.reg) ? 'r' : ''}">Valid votes <b>${fmt(valid)}</b> · rejected ${fmt(f.rej || 0)} · cast ${fmt(f.cast || 0)} of ${fmt(f.reg || X.reg || 0)} registered (${P(f.reg ? (f.cast || 0) / f.reg : null)}) · unaccounted <b>${un}</b></div>`;
++  }
++  function fields(show) {
++    return (X.u.k === 's' ? `<div class="rrow"><label><b>Registered voters in this stream</b><br><small class="mut">from the form (centre total ${fmt(X.reg)})</small></label><input class="rin" id="f_reg" inputmode="numeric" autocomplete="off"></div>` : '') + `<div class="rrow"><label><b>Total ballots cast</b></label><input class="rin" id="f_cast" inputmode="numeric" autocomplete="off"></div><div class="rrow"><label>Rejected / spoilt</label><input class="rin" id="f_rej" inputmode="numeric" autocomplete="off" placeholder="0"></div>` +
++      X.race.cands.map(c => `<div class="rrow"><label><b>${esc(c.n)}</b> <small class="mut">${esc(c.p)}</small></label><input class="rin ${c.o ? 'own' : ''}" id="v_${c.id}" inputmode="numeric" autocomplete="off"></div>`).join('') + (show ? '<div id="rsum"></div>' : '');
++  }
++  function draw() {
++    const m = $('#rent'); if (!m) return; const s = X.step;
++    const head = `<h3>${esc(X.race.pos)} <small class="mut">· ${esc(X.label)}</small></h3>`;
++    if (s === 'photo') m.innerHTML = `${head}<p>1. Photograph the <b>signed result form</b> flat, in good light.</p><input type="file" id="rph" accept="image/*" capture="environment" class="btn">${X.ph ? '<p>' + chip('Photo saved ✓', 'ok') + '</p><button class="btn pri" data-act="rsPhotoNext">Continue</button>' : ''}`;
++    else if (s === 'one') m.innerHTML = `${head}<p>${X.rq ? '2. ' : '1. '}Enter the numbers from the form.</p>${fields(true)}<button class="btn pri mt" data-act="rsNext">Next: re-enter to confirm</button>`;
++    else if (s === 'two') m.innerHTML = `${head}<div class="note">Now <b>re-enter every number again from the paper form</b>. Do not copy from the previous screen. The system seals the results only if both entries match.</div>${fields(false)}<div id="rdiff"></div><button class="btn pri mt" data-act="rsSeal">Seal results</button> <button class="btn mt" data-act="rsBack">Start over</button>`;
++    else m.innerHTML = `${head}<div class="note g"><b>Sealed ✓</b> Entry #${X.seq}. These numbers can no longer be changed by anyone.<div class="mut">Receipt ${esc(String(X.hash).slice(0, 12))}${X.flags && X.flags.length ? ' · flagged for review: ' + esc(X.flags.join(', ')) : ''}</div></div><a class="btn pri mt" href="#/results">Back</a>`;
++    if (s === 'one') $('#rsum').innerHTML = sumHTML();
++  }
++  const call = async (path, extra) => api(path, { e: X.e, r: X.r, u: X.u, ...extra }, { retries: 0 });
++  D.view('/results/enter', {
++    render() { return '<div class="card mt" id="rent"><div class="mut">Loading…</div></div>'; },
++    async mount(root, q) {
++      try {
++        if (!H) H = await api('/results/home', {});
++        const el = H.elections.find(x => x.e === q.e), u = q.u && uObj(q.u), un = el && u && el.units.find(x => uStr(x.u) === uStr(u)), rc = un && un.races.find(x => x.r === q.r);
++        if (!rc) throw new Error('Not available for you');
++        X = { e: q.e, r: q.r, u, label: un.label, reg: un.reg, rq: el.rq, race: rc, step: el.rq ? 'photo' : 'one', ph: null, tok: null, f1: null };
++      } catch (e) { $('#rent').innerHTML = `<div class="note r">${esc(e.message)}</div><a class="btn" href="#/results">Back</a>`; return; }
++      draw();
++      root.oninput = () => { if (X.step === 'one' && $('#rsum')) $('#rsum').innerHTML = sumHTML(); };
++      root.onchange = async ev => {
++        if (ev.target.id !== 'rph' || !ev.target.files[0]) return;
++        try { D.toast('Uploading photo…'); const r = await call('/results/photo', { data: await compress(ev.target.files[0]) }); X.ph = r.ph; draw(); } catch (e) { err(e); }
++      };
++    }
++  });
++  D.act('rsPhotoNext', () => { X.step = 'one'; draw(); });
++  D.act('rsBack', () => { X.step = 'one'; X.tok = null; draw(); });
++  D.act('rsNext', async () => {
++    const f = readForm();
++    try { if (X.u.k === 's' && !(f.reg >= 1 && f.reg <= X.reg)) throw new Error(`Registered voters must be 1 to ${X.reg}`); RS.normForm(X.race, f, f.reg || X.reg); } catch (e) { return err(e); }
++    try { const s = await call('/results/stage', { f }); X.tok = s.tok; X.f1 = f; X.step = 'two'; draw(); } catch (e) { err(e); }
++  });
++  D.act('rsSeal', async () => {
++    const f = readForm(), bad = [];
++    if (f.cast !== X.f1.cast) bad.push('total cast'); if (X.u.k === 's' && f.reg !== X.f1.reg) bad.push('registered'); if (f.rej !== X.f1.rej) bad.push('rejected');
++    X.race.cands.forEach(c => { if (f.votes[c.id] !== X.f1.votes[c.id]) bad.push(c.n); });
++    if (bad.length) { $('#rdiff').innerHTML = `<div class="note r">Does not match your first entry: <b>${esc(bad.join(', '))}</b>. Check the paper form.</div>`; return; }
++    try { const r = await call('/results/confirm', { f, tok: X.tok, ph: X.ph || undefined }); Object.assign(X, { step: 'done', seq: r.seq, hash: r.hash, flags: r.flags }); H = null; draw(); }
++    catch (e) { if (e.code === 'MISMATCH') { X.step = 'one'; X.tok = null; draw(); } err(e); }
++  });
++
++  /* ================= root / special control room ================= */
++  const TEMPLATE = JSON.stringify({ mp: { pos: 'Member of National Assembly, Naivasha', lv: 'c', cd: '168', cands: [{ n: 'Aspirant One', o: true }, { n: 'Aspirant Two', o: true }] }, mca0836: { pos: 'MCA Biashara', lv: 'w', cd: '0836', cands: [{ n: 'Aspirant Three', o: true }, { n: 'Aspirant Four', o: true }] } }, null, 1);
++  const sec = (t, b) => `<div class="card mb"><h3>${t}</h3>${b}</div>`;
++  const inp = (id, ph, w) => `<input id="${id}" placeholder="${ph}" style="width:${w || 12}rem">`;
++  D.view('/results/root', {
++    render() { const g = D.needAdmin('results'); if (g) return g; if (!['root', 'special'].includes(D.role())) return '<div class="note r">Not for your role</div>'; const root = D.role() === 'root';
++      return `<h2 style="margin-top:16px">Results control room</h2>${D.adminNav()}
++      ${sec('Election', `<div id="rel" class="mut">Loading…</div>${root ? `<div class="row mt">${inp('el_e', 'id e.g. p27ke / g27ke')}<select id="el_t"><option value="primary">Party primary</option><option value="general">General election</option></select>${inp('el_n', 'name', 16)}${inp('el_c', 'constituencies e.g. 168', 12)}</div><textarea id="el_r" rows="9" style="width:100%;font-family:monospace">${esc(TEMPLATE)}</textarea><button class="btn pri mt" data-act="rsElCreate">Create draft election</button><div class="mut mt">Races: lv w/c/k/n = ward/constituency/county/national. Primaries accept only our own aspirants. General: set <code>"p":"UDA"</code> and <code>"o":false</code> for opponents.</div>` : ''}`)}
++      ${sec('Polling station roster', `<div class="row">${inp('ro_e', 'election id')}${inp('ro_c', 'constituency', 8)}</div><textarea id="ro_t" rows="6" style="width:100%;font-family:monospace" placeholder="centre_id,centre name,ward_code,registered[,streams]\n0836-01,Naivasha Primary,0836,612,4"></textarea><button class="btn mt" data-act="rsRoster">Save roster (draft only)</button> <button class="btn mt" data-act="rsRosterGet">Load existing</button>`)}
++      ${sec('Party agents (posted to polling centres) &amp; tally officers', `<div class="row">${inp('tm_em', 'email', 16)}${inp('tm_nm', 'name', 10)}<select id="tm_ro"><option value="pagent">Party agent (polling station)</option><option value="tally">Tally officer (ward/constituency)</option></select>${inp('tm_as', 'centres 168:0836-01,168:0836-02 or scopes c:168,w:0836', 22)}<button class="btn pri" data-act="rsTeamAdd">Add</button><button class="btn" data-act="rsTeamAsg">Update assignment</button></div><div id="rag" class="mt mut">Loading…</div>`)}
++      ${root ? sec('Safety controls', `<div class="row">${inp('ct_e', 'election')}${inp('ct_r', 'race', 7)}${inp('ct_u', 's:ST001 or t:c:168', 10)}${inp('ct_w', 'reason (required)', 16)}</div><div class="row mt">${['exclude', 'restore', 'reopen', 'hold', 'release'].map(a => `<button class="btn" data-act="rsCtl" data-a="${a}">${a}</button>`).join('')}</div><div class="mut mt">Exclude = deduct from totals (values stay on the ledger). Reopen = after exclusion, let the agent key a new version. Nothing here can edit a number.</div><div id="rfl" class="mt"></div>`) : ''}
++      ${root ? sec('Agent limits &amp; stream claims', `<div class="row">${inp('lm_st', 'centre id', 10)}${inp('lm_ma', 'max agents', 6)}<button class="btn" data-act="rsLimit">Set max agents for centre</button>${inp('lm_ms', 'streams/agent', 8)}<button class="btn" data-act="rsLimit" data-g="1">Set max streams per agent</button></div><div class="row mt">${inp('rl_e', 'election', 8)}${inp('rl_st', 'centre id', 10)}${inp('rl_sn', 'stream', 5)}<button class="btn" data-act="rsRelease">Release a claimed stream</button></div><div class="mut mt">A centre can have several agents; each covers the streams they set on D-day. Release only works while nothing is sealed for that stream.</div>`) : ''}
++      ${root ? sec('Integrity &amp; switches', `<div class="row">${inp('vf_e', 'election')}<button class="btn pri" data-act="rsVerify">Verify ledger</button><button class="btn" data-act="rsVerify" data-rep="1">Verify + repair roll-ups</button></div><pre id="rvf" class="mt" style="white-space:pre-wrap"></pre><div class="row mt"><button class="btn" data-act="rsFlag" data-k="resultsPublicOn" data-v="1">Public results ON</button><button class="btn" data-act="rsFlag" data-k="resultsPublicOn" data-v="0">Public results OFF</button><button class="btn" data-act="rsKill" data-k="results" data-v="1">Pause entry</button><button class="btn" data-act="rsKill" data-k="results" data-v="0">Resume entry</button></div>`) : ''}
++      ${root ? sec('Read-only partner keys (other platforms)', `<div class="row">${inp('pk_n', 'partner name')}<button class="btn" data-act="rsPk">Create key</button></div><div id="rpk" class="mt"></div>`) : ''}`; },
++    async mount() { loadTop(); }
++  });
++  async function loadTop() {
++    try { const l = await api('/admin/results/election', { action: 'list' }); $('#rel').innerHTML = l.rows.length ? l.rows.map(x => `<div class="rank" style="grid-template-columns:1fr auto auto"><span><b>${esc(x.e)}</b> ${esc(x.name)} ${tyBadge(x.type)}</span>${chip(x.state, x.state === 'open' ? 'ok' : '')}<span>${D.role() === 'root' ? ['open', 'close', 'seal'].map(a => `<button class="btn xs" data-act="rsLife" data-e="${x.e}" data-a="${a}">${a}</button>`).join('') : ''}</span></div>`).join('') : 'No elections yet.'; } catch (e) { $('#rel').textContent = e.message; }
++    try { const ag = await once('adm/agents'); $('#rag').innerHTML = Object.values(ag || {}).map(a => `<div class="rank" style="grid-template-columns:1fr auto auto"><span>${esc(a.nm || a.em)} <small class="mut">${esc(a.em)} · ${a.role === 'pagent' ? 'party agent ' + esc(Object.keys(a.stn || {}).join(', ')) : 'tally ' + esc((a.scp || []).join(', '))}${a.uid ? '' : ' · not signed in yet'}</small></span>${chip(a.st === 'frozen' ? 'FROZEN' : 'active', a.st === 'frozen' ? 'bad' : 'ok')}${D.role() === 'root' ? `<span>${a.st === 'frozen' ? `<button class="btn xs" data-act="rsAg" data-em="${esc(a.em)}" data-a="unfreeze" data-x="1">Unfreeze + restore</button><button class="btn xs" data-act="rsAg" data-em="${esc(a.em)}" data-a="unfreeze">Unfreeze</button>` : `<button class="btn xs" data-act="rsAg" data-em="${esc(a.em)}" data-a="freeze" data-x="1">Freeze + deduct</button><button class="btn xs" data-act="rsAg" data-em="${esc(a.em)}" data-a="freeze">Freeze</button>`}</span>` : ''}</div>`).join('') || 'None yet.'; } catch (e) { $('#rag').textContent = 'Could not load agents'; }
++  }
++  const run = async (fn, okMsg) => { try { const r = await fn(); if (okMsg) D.toast(okMsg); return r; } catch (e) { err(e); } };
++  const asg = s => { const stations = [], scopes = []; s.split(',').map(x => x.trim()).filter(Boolean).forEach(x => { const a = x.split(':'); if (/^[cwk]$/.test(a[0])) scopes.push({ lv: a[0], cd: a[1] }); else stations.push({ c: a[0], st: a[1] }); }); return { stations, scopes }; };
++  D.act('rsElCreate', () => run(async () => { let races; try { races = JSON.parse(val('el_r')); } catch (e) { throw new Error('Races JSON is not valid'); } await api('/admin/results/election', { action: 'create', e: val('el_e').trim(), type: val('el_t'), name: val('el_n'), consts: val('el_c').split(',').map(s => s.trim()).filter(Boolean), races }); loadTop(); }, 'Draft created'));
++  D.act('rsLife', el => { if (!confirm(`${el.dataset.a.toUpperCase()} election ${el.dataset.e}? This cannot be undone.`)) return; run(async () => { await api('/admin/results/election', { action: el.dataset.a, e: el.dataset.e, why: el.dataset.a === 'open' ? '' : prompt('Reason') || '' }); loadTop(); }, 'Done'); });
++  D.act('rsRoster', () => run(async () => { const rows = val('ro_t').split('\n').map(l => l.split(',').map(s => s.trim())).filter(a => a.length >= 4 && a[0] && !/^station/i.test(a[0])).map(a => ({ st: a[0], n: a[1], w: a[2], reg: Number(a[3]), ns: a[4] || null })); const r = await api('/admin/results/roster', { action: 'set', e: val('ro_e').trim(), c: val('ro_c').trim(), rows }); return r; }, 'Roster saved'));
++  D.act('rsRosterGet', () => run(async () => { const r = await api('/admin/results/roster', { e: val('ro_e').trim(), c: val('ro_c').trim() }); $('#ro_t').value = Object.entries(r.rows).map(([st, x]) => `${st},${x.n},${x.w},${x.reg},${x.ns || ''}`).join('\n'); }));
++  D.act('rsTeamAdd', () => run(async () => { await D.backend.addAdmin(val('tm_em').trim(), val('tm_ro'), { name: val('tm_nm'), ...asg(val('tm_as')) }); loadTop(); }, 'Added: they sign in with Google'));
++  D.act('rsTeamAsg', () => run(async () => { await api('/admin/results/assign', { email: val('tm_em').trim(), ...asg(val('tm_as')) }); loadTop(); }, 'Assignment updated'));
++  D.act('rsAg', el => { const why = prompt('Reason (required)'); if (!why) return; run(async () => { const r = await api('/root/results/agent', { email: el.dataset.em, action: el.dataset.a, why, deduct: el.dataset.a === 'freeze' && !!el.dataset.x, restore: el.dataset.a === 'unfreeze' && !!el.dataset.x }); loadTop(); if (r.more) D.toast('More units to adjust: press again'); }, 'Done'); });
++  D.act('rsCtl', el => run(async () => { const r = await api('/root/results/ctl', { action: el.dataset.a, e: val('ct_e').trim(), r: val('ct_r').trim(), u: uObj(val('ct_u').trim()), why: val('ct_w') }); return r; }, 'Done: chained into the ledger'));
++  D.act('rsVerify', el => run(async () => { $('#rvf').textContent = 'Verifying…'; const r = await api('/root/results/verify', { e: val('vf_e').trim(), repair: !!el.dataset.rep }, { timeout: 60000 }); $('#rvf').textContent = (r.chain.ok && r.chain.headOk ? '✅ Ledger intact' : '❌ LEDGER PROBLEM ' + JSON.stringify(r.chain)) + `\n${r.entries} entries · roll-up drift: ${r.drift}${r.repaired ? ' (repaired)' : ''}` + (r.sample.length ? '\n' + JSON.stringify(r.sample, null, 1) : ''); }));
++  D.act('rsLimit', el => run(async () => { await api('/root/results/limits', el.dataset.g ? { maxStreams: Number(val('lm_ms')) } : { st: val('lm_st').trim(), maxAgents: val('lm_ma').trim() }); }, 'Saved'));
++  D.act('rsRelease', () => run(async () => { await api('/admin/results/claim', { e: val('rl_e').trim(), st: val('rl_st').trim(), sn: val('rl_sn').trim() }); }, 'Released'));
++  D.act('rsFlag', el => run(async () => { await D.backend.setFlags({ [el.dataset.k]: el.dataset.v === '1' }); }, 'Saved'));
++  D.act('rsKill', el => run(async () => { await D.backend.setFlags({ kill: { [el.dataset.k]: el.dataset.v === '1' } }); }, 'Saved'));
++  D.act('rsPk', () => run(async () => { const r = await api('/root/results/partner', { action: 'create', name: val('pk_n') }); $('#rpk').innerHTML = `<div class="note"><b>Key (shown once):</b> <code>${esc(r.key)}</code><br>Header: <code>X-Partner-Key</code> · GET /api/public/results/live?e=…&amp;r=…</div>`; }));
++
++  /* ================= big screen ================= */
++  const tv = { i: 0, stop: [] };
++  const STAFF = () => ['root', 'special', 'tally'].includes(D.role());
++  const getPub = p => api(p, null, { method: 'GET', auth: STAFF() });
++  function tvHTML(L) {
++    if (!L) return '<div class="tv"><div class="c mut" style="align-self:center;font-size:2vw">Connecting…</div></div>';
++    const top = L.nodes[L.level] && L.nodes[L.level][L.code], cn = Object.fromEntries(L.cands.map(c => [c.id, c])), rows = top ? top.cands.slice().sort((a, b) => b.v - a.v) : [];
++    const wards = Object.entries(L.nodes.w || {}).sort((a, b) => a[0].localeCompare(b[0]));
++    const tl = []; for (const lv of ['c', 'w', 'k']) for (const [cd, t] of Object.entries((L.tally || {})[lv] || {})) tl.push([lv, cd, t]);
++    return `<div class="tv"><div class="hd">${D.logoImg ? D.logoImg('logo') : ''}<b>${esc(tv.meta.name)}</b> ${tyBadge(tv.meta.type)}<span style="margin-left:auto" class="live">● LIVE</span><span class="mut" style="font-size:1.6vw" id="clk"></span></div>
++    <div style="padding:0 1.5vw"><div style="font-size:2.6vw;font-weight:900">${esc(L.pos)}</div><div class="mut" style="font-size:1.4vw">Stations reporting <b>${top ? top.n : 0} / ${top ? top.N : 0}</b> · turnout ${P(top && top.turnout)} of registered at reporting stations · ${P(top && top.turnoutAll)} of all registered</div><div class="rbar" style="margin:.6vw 0"><i style="width:${top && top.N ? top.n * 100 / top.N : 0}%"></i></div></div>
++    <div class="rtv"><div class="card">${rows.map((r, i) => `<div style="margin:.8vw 0"><div style="display:flex;justify-content:space-between;align-items:baseline"><span class="cn">${i === 0 && r.v ? '👑 ' : ''}${esc(cn[r.id].n)} <small>${esc(cn[r.id].p)}${cn[r.id].own ? ' · OURS' : ''}</small></span><span class="pc">${P(r.ofValid)}</span></div><div class="rbar ${cn[r.id].own ? 'own' : ''}"><i style="width:${(r.ofValid || 0) * 100}%"></i></div><small><b>${fmt(r.v)}</b> votes · ${P(r.ofCast)} of cast · ${P(r.ofReg)} of registered (reporting) · ${P(r.ofRegAll)} of all registered</small></div>`).join('')}</div>
++    <div><div class="card"><h3>Wards</h3>${wards.map(([cd, w]) => { const l = w.cands.slice().sort((a, b) => b.v - a.v)[0]; return `<div class="rank" style="grid-template-columns:1fr auto auto"><span>${esc(wardName(cd))}</span><small>${w.n}/${w.N}</small><b>${l && l.v ? esc(cn[l.id].n.split(' ')[0]) + ' ' + P(l.ofValid) : '–'}</b></div>`; }).join('') || '<span class="mut">—</span>'}</div>
++    ${tl.length ? `<div class="card mt"><h3>Tally officers vs stations</h3>${tl.map(([lv, cd, t]) => `<div class="rank" style="grid-template-columns:1fr auto"><span>${lv === 'w' ? esc(wardName(cd)) : lv === 'c' ? 'Constituency ' + esc(cd) : 'County ' + esc(cd)} <small class="mut">${t.partial ? 'stations still reporting' : ''}</small></span>${t.diff.match ? chip('MATCH', 'ok') : chip('DIFF cast ' + (t.diff.cast > 0 ? '+' : '') + t.diff.cast, t.partial ? 'warn' : 'bad')}</div>${t.diff.match ? '' : `<small class="mut">${L.cands.filter(c => t.diff.v[c.id]).map(c => esc(c.n.split(' ')[0]) + ' ' + (t.diff.v[c.id] > 0 ? '+' : '') + t.diff.v[c.id]).join(' · ')}</small>`}`).join('')}</div>` : ''}</div></div>
++    <div class="tk"><span>Ledger #${L.head.seq} · ${esc(String(L.head.hash || '').slice(0, 16))} · ${(L.feed || []).map(f => esc(f.p)).join(' ● ')}</span></div></div>`;
++  }
++  async function tvLoad() {
++    const q = D.cur().q; if (D.curPath !== '/tv/results') return;
++    try {
++      if (!tv.meta) { tv.meta = await getPub('/public/results/meta?e=' + encodeURIComponent(q.e)); }
++      const rs = tv.meta.races.map(x => x.r), r = q.r || rs[tv.i % rs.length];
++      tv.L = await getPub(`/public/results/live?e=${encodeURIComponent(q.e)}&r=${r}`);
++      const m = $('#main'); if (m && D.curPath === '/tv/results') { m.innerHTML = tvHTML(tv.L); const c = $('#clk'); if (c) c.textContent = new Date().toLocaleTimeString('en-KE', { hour: '2-digit', minute: '2-digit' }); }
++    } catch (e) { /* keep last frame; show message only if nothing yet */ if (!tv.L && $('#main')) $('#main').innerHTML = `<div class="tv"><div class="c" style="align-self:center;font-size:2vw">${esc(e.message)}</div></div>`; }
++  }
++  D.view('/tv/results', {
++    bare: true,
++    render() { return tvHTML(null); },
++    async mount(root, q) {
++      tv.stop.forEach(f => { try { f(); } catch (e) { /* ignore */ } }); tv.stop = []; tv.meta = null; tv.L = null; tv.i = 0; tv.seq = -1;
++      if (!q.e) { $('#main').innerHTML = '<div class="tv"><div class="c" style="align-self:center;font-size:2vw">Add ?e=ELECTION_ID to the address</div></div>'; return; }
++      await tvLoad();
++      const poll = setInterval(tvLoad, STAFF() && D.backend.watch ? 20000 : 4000), rot = setInterval(() => { if (!q.r && tv.meta) { tv.i++; tvLoad(); } }, 15000);
++      tv.stop.push(() => clearInterval(poll), () => clearInterval(rot));
++      if (STAFF() && D.backend.watch) { const un = await D.backend.watch(`res/${q.e}/head`, h => { if (h && h.seq !== tv.seq) { tv.seq = h.seq; tvLoad(); } }); tv.stop.push(un); }   // instant refresh on every sealed result, no polling cost
++      const guard = setInterval(() => { if (D.curPath !== '/tv/results') { tv.stop.forEach(f => { try { f(); } catch (e) { /* ignore */ } }); clearInterval(guard); } }, 2000);
++    }
++  });
++})();
+diff --git a/web/public/sw.js b/web/public/sw.js
+index b39be5f..dbff5f9 100644
+--- a/web/public/sw.js
++++ b/web/public/sw.js
+@@ -2,8 +2,8 @@
+  * Firebase SDK (versioned, immutable) is cached too so a cold start offline still boots. /api/ is never touched. */
+ const V = 'dcp-shell-v5', SDK = 'https://www.gstatic.com/firebasejs/11.0.2/';
+ const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'css/app.css', 'assets/brand/dcp-logo.png',
+-  'js/shared/validate.js', 'js/shared/geo.js', 'js/shared/geo-nakuru.js', 'js/shared/points.js', 'js/shared/aspirant.js', 'js/shared/poll.js', 'js/config.js', 'js/core.js', 'js/outbox.js', 'js/xlsx-lite.js',
+-  'js/adapters/local.js', 'js/adapters/firebase.js', 'js/ui-shell.js', 'js/pwa.js', 'js/ui-public.js', 'js/ui-admin.js', 'js/ui-tools.js', 'js/ui-aspirants.js', 'js/ui-voices.js', 'js/ui-polls.js', 'js/app.js'];
++  'js/shared/validate.js', 'js/shared/geo.js', 'js/shared/geo-nakuru.js', 'js/shared/points.js', 'js/shared/aspirant.js', 'js/shared/poll.js', 'js/shared/results.js', 'js/config.js', 'js/core.js', 'js/outbox.js', 'js/xlsx-lite.js',
++  'js/adapters/local.js', 'js/adapters/firebase.js', 'js/ui-shell.js', 'js/pwa.js', 'js/ui-public.js', 'js/ui-admin.js', 'js/ui-tools.js', 'js/ui-aspirants.js', 'js/ui-voices.js', 'js/ui-polls.js', 'js/ui-results.js', 'js/app.js'];
+ const SDK_ENTRIES = ['firebase-app.js', 'firebase-auth.js', 'firebase-database.js'].map(f => SDK + f);
+ 
+ async function crawl(c, url, seen, depth) {      // cache an SDK module and the modules it imports (best effort)

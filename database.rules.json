@@ -2,16 +2,21 @@
   "rules": {
     ".read": false,
     ".write": false,
-
     "live": {
       ".read": true,
-      "leaders": { ".read": true },
-      "stats": { ".read": true },
-      "feed": { ".read": true },
-      "results": { ".read": true }
+      "leaders": {
+        ".read": true
+      },
+      "stats": {
+        ".read": true
+      },
+      "feed": {
+        ".read": true
+      }
     },
-    "public": { ".read": true },
-
+    "public": {
+      ".read": true
+    },
     "users": {
       "$uid": {
         ".read": "auth != null && auth.uid === $uid"
@@ -23,24 +28,41 @@
         ".indexOn": ".key"
       }
     },
-
     "adm": {
       ".read": "auth != null && (auth.token.role === 'root' || auth.token.role === 'special')"
     },
     "ops": {
-      "flags": { ".read": "auth != null && auth.token.role === 'root'" }
+      "flags": {
+        ".read": "auth != null && auth.token.role === 'root'"
+      }
     },
-
     "lb": {
       "m": {
-        "all": { ".indexOn": ".value" },
-        "w": { "$ward": { ".indexOn": ".value" } },
-        "v": { "$village": { ".indexOn": ".value" } }
+        "all": {
+          ".indexOn": ".value"
+        },
+        "w": {
+          "$ward": {
+            ".indexOn": ".value"
+          }
+        },
+        "v": {
+          "$village": {
+            ".indexOn": ".value"
+          }
+        }
       },
-      "r": { "all": { ".indexOn": ".value" } },
-      "g": { "all": { ".indexOn": ".value" } }
+      "r": {
+        "all": {
+          ".indexOn": ".value"
+        }
+      },
+      "g": {
+        "all": {
+          ".indexOn": ".value"
+        }
+      }
     },
-
     "aspIdx": {},
     "poll": {},
     "pv": {},
@@ -54,6 +76,21 @@
     "refs": {},
     "pend": {},
     "cap": {},
-    "rl": {}
+    "rl": {},
+    "res": {
+      ".read": "auth != null && (auth.token.role === 'root' || auth.token.role === 'special' || auth.token.role === 'tally')",
+      "$e": {
+        "d": {
+          "$r": {
+            "s": {
+              ".indexOn": [
+                "w"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "pk": {}
   }
 }

@@ -10,7 +10,8 @@ const V = require('../shared/validate');
 const aspirants = require('./aspirants');
 const { guard } = require('../lib/flags');
 
-const ROLES_BY = { root: ['special', 'candidate', 'agent'], special: ['candidate', 'agent'] };
+const ROLES_BY = { root: ['special', 'candidate', 'agent', 'pagent', 'tally'], special: ['candidate', 'agent', 'pagent', 'tally'] };
+const RES = require('./resultsAdmin');
 const col = () => admin.firestore().collection('invites');
 const emailKey = e => sha256(String(e).trim().toLowerCase());
 
@@ -22,11 +23,14 @@ async function addAdmin(ctx, body) {
   if (!ROLES_BY[user.role].includes(role)) throw E.forbidden(`You cannot add ${role}`);
   const ref = col().doc(emailKey(email));
   if ((await ref.get()).exists) throw E.conflict('This email already has a role (edit or suspend it instead)');
+  const asg = (role === 'pagent' || role === 'tally') ? RES.cleanAssign(body) : { stn: {}, scp: [] };   // polling-station party agent / constituency tally officer
+  if (role === 'pagent') await RES.checkCaps(RES.ekOf(email), asg.stn);
   const aid = role === 'candidate' ? String(body.aid || '') : '';
   // check before the invite exists, so a bad aspirant id never leaves a half-made agent behind
   if (aid && !(/^[a-f0-9]{20}$/.test(aid) && (await admin.firestore().collection('aspirants').doc(aid).get()).exists)) throw E.badRequest('Aspirant not found');
-  const doc = { email, name: String(body.name || '').trim().slice(0, 60), role, scope: body.scope || null, status: 'active', aid: null, by: user.uid, at: admin.firestore.FieldValue.serverTimestamp() };
+  const doc = { email, name: String(body.name || '').trim().slice(0, 60), role, scope: body.scope || null, status: 'active', aid: null, ...(asg.scp.length || Object.keys(asg.stn).length ? { stn: asg.stn, scp: asg.scp } : {}), by: user.uid, at: admin.firestore.FieldValue.serverTimestamp() };
   await ref.create(doc);
+  if (role === 'pagent' || role === 'tally') await RES.setAgentRec(email, doc.name, role, { st: 'active', stn: role === 'pagent' ? asg.stn : null, scp: role === 'tally' ? asg.scp : null });
   if (aid) await aspirants.attach(aid, email); // many agents per aspirant, one aspirant per agent
   await audit(ctx, 'admins.add', emailKey(email).slice(0, 12), { role, aid: aid || null });
   return { ok: true };
@@ -39,8 +43,10 @@ async function claim(ctx) {
   const s = await col().doc(emailKey(user.email)).get();
   if (!s.exists || s.data().status !== 'active') return { role: 'member' };
   const d = s.data();
-  const claims = { role: d.role, ...(d.pa ? { pa: 1 } : {}), ...(d.scope ? { scl: d.scope.level, scc: d.scope.code } : {}) };
+  const ek = (d.role === 'pagent' || d.role === 'tally') ? RES.ekOf(user.email) : null;
+  const claims = { role: d.role, ...(ek ? { ek } : {}), ...(d.pa ? { pa: 1 } : {}), ...(d.scope ? { scl: d.scope.level, scc: d.scope.code } : {}) };
   await admin.auth().setCustomUserClaims(user.uid, claims);
+  if (ek) await admin.database().ref(`adm/agents/${ek}`).update({ uid: user.uid });
   await s.ref.update({ claimedBy: user.uid, claimedAt: admin.firestore.FieldValue.serverTimestamp() });
   await audit(ctx, 'admins.claim', emailKey(user.email).slice(0, 12), { role: d.role });
   return { role: d.role, refresh: true }; // client must call getIdToken(true)
@@ -76,6 +82,7 @@ async function removeAdmin(ctx, body) {
   const d = s.data();
   if (d.role === 'root') throw E.forbidden();
   if (d.aid) await aspirants.detach(d.aid, ref.id);
+  if (d.role === 'pagent' || d.role === 'tally') await admin.database().ref(`adm/agents/${RES.ekOf(body.email)}`).remove();
   if (d.claimedBy) { await admin.auth().setCustomUserClaims(d.claimedBy, {}); await admin.auth().revokeRefreshTokens(d.claimedBy); }
   await ref.delete();
   await audit(ctx, 'admins.remove', emailKey(body.email).slice(0, 12), { role: d.role });
