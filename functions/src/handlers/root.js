@@ -14,6 +14,7 @@ async function setFlags(ctx, body) {
   const p = body.patch || {}, cur = merge((await admin.database().ref('ops/flags').once('value')).val()), next = { ...cur, kill: { ...cur.kill } };
   for (const k of BOOL) if (k in p) next[k] = !!p[k];
   for (const k of ['nominationDate', 'electionDate', 'minRegDate']) if (k in p) { if (!DATE.test(p[k])) throw E.badRequest(`${k} must be YYYY-MM-DD`); next[k] = p[k]; }
+  if ('pollBlackoutDays' in p) { const n = Math.round(+p.pollBlackoutDays); if (!(n >= 0 && n <= 14)) throw E.badRequest('Blackout days must be 0 to 14'); next.pollBlackoutDays = n; }
   if ('target' in p) { const n = Math.round(+p.target); if (!(n > 0 && n < 1e8)) throw E.badRequest('Bad target'); next.target = n; }
   if (p.kill) for (const [k, v] of Object.entries(p.kill)) { if (!(k in DEFAULTS.kill)) throw E.badRequest(`Unknown switch ${k}`); next.kill[k] = !!v; }
   if (p.scope) { if (!['constituency', 'county', 'national'].includes(p.scope.level)) throw E.badRequest('Bad scope'); next.scope = { level: p.scope.level, code: String(p.scope.code || '') }; }

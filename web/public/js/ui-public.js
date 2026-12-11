@@ -32,12 +32,13 @@
         <p class="lead">Your voice. Your ward. Your party. Join the movement, shape who carries our flag, and be counted. It takes one minute.</p>
         <div class="row"><a class="btn pri big" href="#/join">${me ? 'My profile' : '✊ Join the movement'}</a><a class="btn big" href="#/leaders">🏆 Leaderboard</a></div>
         <p class="mut mt sm">${esc(P.REWARDS_COPY.short)}</p></section>
-        ${D.flagBanner()}<div id="v">${landBody(D._s)}</div><div id="wall"></div>
+        ${D.flagBanner()}<div id="polls"></div><div id="v">${landBody(D._s)}</div><div id="wall"></div>
         <h2>How it works</h2><div class="g3">
         ${[['Sign in with Google', 'One tap. No password to remember.'], ['Confirm who you are', 'Enter your ID number and date of birth. If the party already registered you, we link it. If not, a short form finishes it.'], ['Earn points, climb ranks', 'Invite friends, check in daily, take part. Top members who make a real difference will be rewarded by the party.']].map(([t, d], i) => `<div class="card step"><b class="num">${i + 1}</b><div><b>${t}</b><div class="mut">${d}</div></div></div>`).join('')}</div>
         <div class="card note g mt2"><b>Rewards.</b> ${esc(P.REWARDS_COPY.long)}</div>`;
     },
     mount(main) {
+      if (D.pollsMount) D.pollsMount(D.$('#polls', main), false);
       D.wallMount(D.$('#wall', main));
       D.backend.stats(D.state.filters).then(s => { D._s = s; const v = D.$('#v', main); if (v) { v.innerHTML = landBody(s); D.animate(v); } }).catch(e => { const v = D.$('#v', main); if (v) v.innerHTML = `<div class="card note r mt">Could not load numbers (Ref ${D.errRef(e)}). Pull to refresh.</div>`; });
     }

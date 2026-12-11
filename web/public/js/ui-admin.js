@@ -4,7 +4,7 @@
   const shown = {};
   const num = (key, val, cls) => `<b class="${cls || ''}" data-cu="${key}" data-to="${val}" data-v="${shown[key] || 0}">${fmt(shown[key] || 0)}</b>`;
   const animate = root => $$('[data-cu]', root).forEach(el => { const to = +el.dataset.to; shown[el.dataset.cu] = to; D.countUp(el, to); });
-  const nav = () => `<div class="row mt mb">${D.can('register') ? '<a class="btn pri" href="#/admin/register">✍️ Register members</a><a class="btn" href="#/admin/import">📥 Import Excel/CSV</a>' : ''}${D.can('members') ? '<a class="btn" href="#/admin/members">👥 Members</a>' : ''}${D.can('aspirants') ? '<a class="btn" href="#/admin/aspirants">🎤 Aspirants</a>' : ''}${D.can('admins') ? '<a class="btn" href="#/admin/team">🧑‍🤝‍🧑 Team</a>' : ''}<a class="btn" href="#/tv" target="_blank" rel="noopener">📺 Big screen</a>${D.can('flags') ? '<a class="btn" href="#/admin/root">🛡️ Root console</a>' : ''}<a class="btn" href="#/admin/next">🧭 Coming next</a></div>`;
+  const nav = () => `<div class="row mt mb">${D.can('register') ? '<a class="btn pri" href="#/admin/register">✍️ Register members</a><a class="btn" href="#/admin/import">📥 Import Excel/CSV</a>' : ''}${D.can('members') ? '<a class="btn" href="#/admin/members">👥 Members</a>' : ''}${D.can('aspirants') ? '<a class="btn" href="#/admin/aspirants">🎤 Aspirants</a>' : ''}${D.can('polls') ? '<a class="btn" href="#/admin/polls">📊 Polls</a>' : ''}${D.can('admins') ? '<a class="btn" href="#/admin/team">🧑‍🤝‍🧑 Team</a>' : ''}<a class="btn" href="#/tv" target="_blank" rel="noopener">📺 Big screen</a>${D.can('flags') ? '<a class="btn" href="#/admin/root">🛡️ Root console</a>' : ''}<a class="btn" href="#/admin/next">🧭 Coming next</a></div>`;
   D.adminNav = nav;
 
   /* ---------------- Dashboard ---------------- */

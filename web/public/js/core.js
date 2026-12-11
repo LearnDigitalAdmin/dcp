@@ -40,8 +40,8 @@
 
   /* capabilities by role (UI gating only: the server enforces the same matrix) */
   const CAPS = {
-    root: ['dash', 'register', 'import', 'members', 'export', 'flags', 'admins', 'logs', 'brand', 'scope', 'sim', 'quarantine', 'village', 'aspirants'],
-    special: ['dash', 'register', 'import', 'members', 'admins', 'village', 'aspirants'],
+    root: ['dash', 'register', 'import', 'members', 'export', 'flags', 'admins', 'logs', 'brand', 'scope', 'sim', 'quarantine', 'village', 'aspirants', 'polls'],
+    special: ['dash', 'register', 'import', 'members', 'admins', 'village', 'aspirants', 'polls'],
     candidate: ['dash', 'aspirants'], agent: ['dash'], member: [], visitor: []
   };
   D.role = () => (D.state.session ? D.state.session.role : 'visitor');

@@ -10,7 +10,7 @@ const DEFAULTS = {
   kill: { selfRegister: false, adminRegister: false, import: false, signIn: false, referrals: false, points: false,
     publicStats: false, bigScreen: false, polls: false, voting: false, results: false, resultsPublic: false, uploads: false, export: false, aspirants: false, aspirantEdit: false, voices: false, updates: false },
   isNomCampaign: false, nominationDate: '2027-05-08', electionDate: '2027-08-10',
-  target: 20000, scope: { level: 'constituency', code: '168' }, liveBoost: false, requirePhoneLast4: false, minRegDate: '2025-05-01'
+  target: 20000, scope: { level: 'constituency', code: '168' }, liveBoost: false, requirePhoneLast4: false, minRegDate: '2025-05-01', pollBlackoutDays: 5
 };
 let cache = null, at = 0;
 

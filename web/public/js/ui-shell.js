@@ -26,7 +26,7 @@
   D.act('fClear', () => { D.state.filters = { countyCode: '', constCode: '', ward: '', village: '', from: '', to: '' }; D.store.set('filters', D.state.filters); D.render(); });
 
   function navItems() {
-    const a = [['/', '🏠', 'Home'], [D.backend.hasMe && D.backend.hasMe() ? '/me' : '/join', D.backend.hasMe && D.backend.hasMe() ? '⭐' : '✊', D.role() === 'member' ? 'Me' : 'Join'], ['/aspirants', '🎤', 'Aspirants'], ['/leaders', '🏆', 'Leaders']];
+    const a = [['/', '🏠', 'Home'], [D.backend.hasMe && D.backend.hasMe() ? '/me' : '/join', D.backend.hasMe && D.backend.hasMe() ? '⭐' : '✊', D.role() === 'member' ? 'Me' : 'Join'], ['/aspirants', '🎤', 'Aspirants'], ['/polls', '📊', 'Polls'], ['/leaders', '🏆', 'Leaders']];
     if (D.isAdmin()) a.push(['/admin', '📊', 'Admin']);
     return a;
   }

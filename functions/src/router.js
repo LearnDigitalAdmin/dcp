@@ -16,6 +16,7 @@ const pub = require('./handlers/public');
 const meH = require('./handlers/me');
 const asp = require('./handlers/aspirants');
 const vox = require('./handlers/voices');
+const polls = require('./handlers/polls');
 
 // auth: 'none' | 'user' (any signed-in) ; roles are enforced inside handlers; strict = check token revocation
 const ROUTES = {
@@ -26,6 +27,16 @@ const ROUTES = {
   'GET /public/aspirant': { h: asp.publicOne, auth: 'none', cache: 'public, max-age=30, s-maxage=60' },
   'GET /public/aspirant-photo': { h: asp.publicPhoto, auth: 'none', cache: 'public, max-age=3600, s-maxage=3600' },
   'GET /public/updates': { h: asp.publicUpdates, auth: 'none', cache: 'public, max-age=30, s-maxage=60' },
+  'GET /public/polls': { h: polls.publicList, auth: 'none', cache: 'public, max-age=20, s-maxage=30, stale-while-revalidate=60' },
+  'POST /polls/list': { h: polls.list, auth: 'user' },
+  'POST /polls/vote': { h: polls.vote, auth: 'user' },
+  'POST /polls/results': { h: polls.results, auth: 'user' },
+  'POST /admin/polls/board': { h: polls.board, auth: 'user', strict: true },
+  'POST /admin/polls/detail': { h: polls.detail, auth: 'user', strict: true },
+  'POST /admin/polls/save': { h: polls.save, auth: 'user', strict: true },
+  'POST /admin/polls/status': { h: polls.status, auth: 'user', strict: true },
+  'POST /admin/polls/delete': { h: polls.remove, auth: 'user', strict: true },
+  'POST /root/polls/recount': { h: polls.recount, auth: 'user', strict: true },
   'POST /voices/send': { h: vox.send, auth: 'user' },
   'POST /voices/mine': { h: vox.mine, auth: 'user' },
   'POST /events/rsvp': { h: vox.rsvp, auth: 'user' },
@@ -65,7 +76,7 @@ const ROUTES = {
   'POST /log/error': { h: clientError, auth: 'optional' }
 };
 // Reserved for later phases (see CONTRACT.md section 11): editor extras, polls, primaries results.
-const LATER = [/^\/editor/, /^\/polls/, /^\/results/, /^\/stations/];
+const LATER = [/^\/editor/, /^\/results/, /^\/stations/];
 
 async function clientError(ctx, body) {
   await enforce(`cerr:${ctx.ip}`, 20, 60);

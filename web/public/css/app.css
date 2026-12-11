@@ -94,3 +94,5 @@ textarea{resize:vertical;min-height:84px}
 .av{width:72px;height:72px;border-radius:16px;object-fit:cover;flex:none;border:2px solid var(--g);background:var(--card2)}
 .av.big{width:132px;height:132px;border-radius:24px}.av.ph{display:grid;place-items:center;font-size:26px;font-weight:900;color:var(--g)}
 a.acard{display:flex;gap:12px;align-items:center;color:var(--ink)}a.acard:hover{border-color:var(--g)}
+
+.opt{display:flex;gap:10px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-radius:12px;margin:6px 0;cursor:pointer}.opt input{width:auto;margin:0}.opt.on{border-color:var(--g);background:#39ff6a14}.opt .av{width:34px;height:34px;border-radius:50%;object-fit:cover}

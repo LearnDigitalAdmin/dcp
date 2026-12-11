@@ -305,12 +305,12 @@ KPIs: total, today (vs yesterday), 7 days, Google-linked %, youth (18–35) %, w
 **Switches (root only):** `kill.voices` stops new messages (inbox and replies stay); `kill.updates` hides updates/events and stops publishing and RSVP (removal still works); `kill.aspirantEdit` (campaign silence) also freezes agent publishing, removal and replies; `kill.aspirants` hides all of it from the public.
 **Not built:** editor FAQ, drafts, themed/measurable promises (Phase 4 anchors on the existing manifesto item ids).
 
-### 11.7 M4 Opinion polls *(Phase 2)*
-- Poll = question, type (aspirant race for a position/area, or issue), **required candidate list** (cannot publish without ≥2 candidates for aspirant polls), open/close dates, scope (ward/constituency), disclosure block.
-- **Hide-until-vote:** results endpoints return `locked:true` with no numbers until the caller has a vote record for that poll; the vote and the reveal are one call. Cached aggregates are never served to non-voters (separate endpoint, no edge cache).
-- One vote per member per poll (`pollVotes/{pollId}_{memberId}`), editable until close optional; vote tallies in RTDB counters.
-- **`isNomCampaign`** (root flag) opens/closes **nomination** opinion polls globally; other polls follow their own dates. Auto-blackout of published results near `nominationDate`/`electionDate` (§8.7).
-- Points: participation only (`poll_vote`), **identical whichever option is chosen** (never reward a choice).
+### 11.7 M4 Opinion polls *(built; routes `/polls/*`, `/public/polls`, `/admin/polls/*`, `/root/polls/recount`)*
+- **Poll** = question, `kind` (`nom`: open only while root flag `isNomCampaign` is on; `open`: own dates), `aud` (`member`, or `public` = root only), optional `position` + `areaCode` (MCA = ward, MP = constituency, Woman Rep/Senator/Governor = county; members only ever see polls of their own area), **2 to 12 candidates required** (aspirant-linked or typed). Per-poll status `draft|live|paused|closed`; only root pauses/resumes (per-poll kill switch). After the first vote the race, candidates and audience are frozen.
+- **Hide-until-vote:** `/polls/list`, `/polls/results` and `/polls/vote` return numbers only when the caller has a ballot; the vote call returns the results. `/public/polls` (edge cached) carries options of public polls and only titles of member polls (teasers that call non-members to join), never counts.
+- **One ballot per poll**, stored under an HMAC key that differs per poll (no account id in the ballot). A vote can be changed **3 days after the last vote**, never earlier. Public polls need a verified Google email (Gmail dots/plus aliases count as one person), Turnstile on every vote, and a per-IP-per-poll daily cap. Staff accounts cannot vote.
+- **Blackout:** results to members, public voters and the big screen are hidden from `pollBlackoutDays` (default 5, root sets 0-14) before `nominationDate` and `electionDate` through that day. Root/special consoles always see results. Switches: `kill.polls, voting, results, resultsPublic` (+ `bigScreen` for the screen).
+- **Tracking (staff):** per option totals, by ward, sex, youth (<=35) and day, plus candidate popularity pooled across polls; big screen at `#/tv/polls` (staff signs in on the display). Points: `poll_vote`, first vote only, identical whichever option is chosen. Repair: root `recount` (poll must not be open).
 
 ### 11.8 M5 Primaries (nominations) results: *the critical module* *(Phase 3)*
 **Actors:** **party agents** (ours) at each polling station. *(IEBC ROs/POs are IEBC officials; this system never calls our users that.)* Candidate agents may observe their own aspirant's totals.
@@ -334,7 +334,7 @@ Invite-only; root adds special admins; special adds candidate/party agents; clai
 
 ### 11.10 M7 Flags, dates, kill switches *(Phase 1, built)*
 Root-only. Flags in RTDB `ops/flags` (public subset mirrored to `public/flags`, cached ≤20 s per function instance):
-`lockdown, readOnly, kill{selfRegister, adminRegister, import, signIn, referrals, points, publicStats, bigScreen, polls, voting, results, resultsPublic, uploads, export, aspirants, aspirantEdit, voices, updates}, isNomCampaign, nominationDate, electionDate, target, scope{level,code}, liveBoost, requirePhoneLast4, minRegDate`.
+`lockdown, readOnly, kill{selfRegister, adminRegister, import, signIn, referrals, points, publicStats, bigScreen, polls, voting, results, resultsPublic, uploads, export, aspirants, aspirantEdit, voices, updates}, isNomCampaign, nominationDate, electionDate, target, scope{level,code}, liveBoost, requirePhoneLast4, minRegDate, pollBlackoutDays`.
 **Non-destructive by construction:** a switch only refuses new operations (HTTP 503 `FEATURE_OFF`) and hides UI; data is untouched. Root always passes the guard so root can repair. **Data operations** (all soft): quarantine/restore a batch, soft-delete a member, move a member's ward, merge duplicate records, bulk reassign registrar. *Hard erase* exists only as an explicit root script for legal deletion requests.
 
 ### 11.11 M8 Gamification & sharing *(Phase 1, built; see §12)*
