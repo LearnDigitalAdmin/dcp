@@ -4,7 +4,7 @@
   const shown = {};
   const num = (key, val, cls) => `<b class="${cls || ''}" data-cu="${key}" data-to="${val}" data-v="${shown[key] || 0}">${fmt(shown[key] || 0)}</b>`;
   const animate = root => $$('[data-cu]', root).forEach(el => { const to = +el.dataset.to; shown[el.dataset.cu] = to; D.countUp(el, to); });
-  const nav = () => `<div class="row mt mb">${D.can('register') ? '<a class="btn pri" href="#/admin/register">✍️ Register members</a><a class="btn" href="#/admin/import">📥 Import Excel/CSV</a>' : ''}${D.can('members') ? '<a class="btn" href="#/admin/members">👥 Members</a>' : ''}<a class="btn" href="#/tv" target="_blank" rel="noopener">📺 Big screen</a>${D.can('flags') ? '<a class="btn" href="#/admin/root">🛡️ Root console</a>' : ''}<a class="btn" href="#/admin/next">🧭 Coming next</a></div>`;
+  const nav = () => `<div class="row mt mb">${D.can('register') ? '<a class="btn pri" href="#/admin/register">✍️ Register members</a><a class="btn" href="#/admin/import">📥 Import Excel/CSV</a>' : ''}${D.can('members') ? '<a class="btn" href="#/admin/members">👥 Members</a>' : ''}${D.can('aspirants') ? '<a class="btn" href="#/admin/aspirants">🎤 Aspirants</a>' : ''}${D.can('admins') ? '<a class="btn" href="#/admin/team">🧑‍🤝‍🧑 Team</a>' : ''}<a class="btn" href="#/tv" target="_blank" rel="noopener">📺 Big screen</a>${D.can('flags') ? '<a class="btn" href="#/admin/root">🛡️ Root console</a>' : ''}<a class="btn" href="#/admin/next">🧭 Coming next</a></div>`;
   D.adminNav = nav;
 
   /* ---------------- Dashboard ---------------- */
@@ -30,7 +30,7 @@
       const g = D.needAdmin('dash'); if (g) return g;
       const staff = D.can('members');
       return `<h2 style="margin-top:16px">Dashboard <span class="pill ${D.role() === 'root' ? 'bad' : 'info'}">${esc(D.role())}</span></h2>${D.flagBanner()}${nav()}
-        ${staff ? `<div id="dv">${dash(D._as)}</div>` : '<div class="card note g">Your editor / results-entry workspace arrives in the next phase. See <a href="#/admin/next">what is coming</a>.</div>'}`;
+        ${staff ? `<div id="dv">${dash(D._as)}</div>` : D.can('aspirants') ? '<div class="card note g">Open <a href="#/admin/aspirants">your aspirant</a> to manage the profile and manifesto.</div>' : '<div class="card note g">Your results-entry workspace arrives in a later phase. See <a href="#/admin/next">what is coming</a>.</div>'}`;
     },
     mount(main) { if (!D.can('members')) return; D.backend.stats(D.state.filters).then(s => { D._as = s; const v = $('#dv', main); if (v) { v.innerHTML = dash(s); animate(v); } }).catch(e => { const v = $('#dv', main); if (v) v.innerHTML = `<div class="note r">Could not load (Ref ${D.errRef(e)})</div>`; }); }
   });
@@ -75,7 +75,7 @@
     const r = V.validateMember(rec, { geo: geo(), defaults: defaults(), requirePhone: false });
     const errs = r.errors.map(e => e.f === 'ward' && !rec.wardCode ? { f: 'ward', m: 'Pick the default ward first' } : e);
     const nid = V.normId(rec.idNo).value, at = nid && RD.seen.get(nid);
-    if (at) errs.push({ f: 'idNo', m: `This ID was already entered on this device (${at})` });
+    if (at) errs.push({ f: 'idNo', m: `This ID was already entered on this device (${at}). Check the ID card; if it is the same person, skip this row.` });
     return { r, errs };
   }
   function refreshCtx() {
@@ -96,10 +96,10 @@
       <div class="card mt" id="re">
         <div class="row between"><h3>New member</h3><span class="pill info" id="re_pos"></span></div>
         <div class="g2 mt">
-          ${txt('idNo', 'ID NO', 'inputmode="numeric" maxlength="9" aria-label="ID number"')}
+          ${txt('idNo', 'ID NO', 'inputmode="numeric" maxlength="10" aria-label="ID number"')}
           ${txt('surname', 'SURNAME', 'style="text-transform:uppercase"')}
           ${txt('otherNames', 'OTHER NAMES', 'style="text-transform:uppercase"')}
-          ${txt('dob', 'DATE OF BIRTH', 'inputmode="numeric" placeholder="dd/mm/yyyy" maxlength="10" data-input="maskDob"')}
+          ${txt('dob', 'DATE OF BIRTH', 'inputmode="numeric" placeholder="ddmmyyyy or yyyy" maxlength="10" data-input="maskDob"')}
           <div><label class="f" ${mt}>SEX</label><select data-f="sex" data-change="fieldCheck"><option value=""></option><option>M</option><option>F</option></select><div class="rowmsg" data-e="sex"></div></div>
           <div><label class="f" ${mt}>PWD</label><label class="row" style="gap:8px;padding:9px 0"><input data-f="pwd" type="checkbox" style="width:auto"> Person with disability <span class="mut sm">(Tab to reach)</span></label></div>
           ${txt('phone', 'MOBILE NO', 'inputmode="tel" placeholder="07XX…" maxlength="14" enterkeyhint="done"')}
@@ -115,11 +115,10 @@
   async function obxHTML() {
     const el = $('#obx'); if (!el) return;
     const l = (await D.outbox.list()).sort((a, b) => b.ts - a.ts), c = await D.outbox.counts();
-    const pill = i => ({ pending: '<span class="pill warn">waiting to send</span>', syncing: '<span class="pill info">sending…</span>', synced: '<span class="pill ok">saved ✓</span>', duplicate: '<span class="pill info">already on file</span>', rejected: '<span class="pill bad">fix needed</span>' }[i.status]);
-    el.innerHTML = `<div class="row between"><h3>Recent entries · saved on this device → server</h3><div class="row"><span class="pill ok">${c.synced} saved</span><span class="pill warn">${c.pending + c.syncing} waiting</span><span class="pill info">${c.duplicate} on file</span><span class="pill bad">${c.rejected} fix</span></div></div>
-      ${!D.net.online() ? '<div class="note r mt">Offline: entries are stored safely on this device and will upload automatically when you are back online. Do not clear browser data.</div>' : ''}
-      <div class="mt" style="max-height:300px;overflow:auto">${l.slice(0, 40).map(i => `<div class="rank" style="grid-template-columns:1fr auto"><span>${esc(i.label || 'Record')} <span class="mut sm">${esc(i.idMask)}${i.ref ? ' · ' + esc(i.ref) : ''}</span>${i.result && i.result.errors ? `<div class="rowmsg">${esc(i.result.errors.map(e => e.m).join('; '))}</div>` : ''}${i.status === 'duplicate' ? '<div class="mut sm">This ID is already registered, so nothing changed.</div>' : ''}</span><span class="row" style="gap:6px">${i.status === 'rejected' && i.payload && i.payload.idNo ? `<button class="btn xs" data-act="fixItem" data-cid="${esc(i.cid)}">Fix</button>` : ''}${pill(i)}</span></div>`).join('') || '<p class="mut">Nothing saved yet.</p>'}</div>
-      <div class="row mt"><button class="btn xs" data-act="syncNow">Sync now</button><button class="btn xs" data-act="clearDone">Clear finished</button></div>`;
+    el.innerHTML = `<div class="row between"><h3>Waiting and problem entries</h3><div class="row"><span class="pill ok">${c.synced} saved</span><span class="pill warn">${c.pending + c.syncing} waiting</span><span class="pill bad">${c.duplicate} on file</span><span class="pill bad">${c.rejected} fix</span></div></div>
+      ${!D.net.online() ? '<div class="note r mt">Offline: entries are stored safely on this device. They upload and are checked for duplicates when you are back online. Do not clear browser data.</div>' : ''}
+      <div class="mt" style="max-height:300px;overflow:auto">${l.slice(0, 40).map(i => D.syncRow(i, true)).join('') || '<p class="mut">Nothing waiting. Saved records leave this list automatically.</p>'}</div>
+      <div class="row mt"><button class="btn xs" data-act="syncNow">Sync now</button><button class="btn xs" data-act="clearDone">Dismiss all problems</button></div>`;
   }
   D.bus.on('outbox', () => { if (D.curPath === '/admin/register') obxHTML(); });
   D.bus.on('net', () => { if (D.curPath === '/admin/register') { obxHTML(); const b = $('#offbtn'); if (b) b.textContent = D.state.forceOffline ? '📶 Go back online' : '✈️ Simulate offline'; } });
@@ -172,10 +171,28 @@
         const el = first ? fld(first) : by.ward ? $('#t_ward') : by.regDate ? $('#t_date') : null; el && el.focus();
         D.toast(`Fix ${Object.keys(by).length} field${Object.keys(by).length > 1 ? 's' : ''} first`, true); return;
       }
+      const nid = V.normId(rec.idNo).value;
+      if ((await D.outbox.list()).some(i => i.payload && V.normId(i.payload.idNo).value === nid && ['pending', 'syncing'].includes(i.status))) {
+        setErr('idNo', 'This ID is already waiting to be sent'); note('➜ Nothing to do for the earlier entry. If this is a different person, check the ID card.', 'r'); fld('idNo').focus(); return;
+      }
       if (!RD.batchId) RD.batchId = 'SH' + Date.now().toString(36).toUpperCase();
-      const d = defaults();
-      await D.outbox.add([rec], { source: 'admin', batchId: RD.batchId, sheetNo: RD.sheetNo, defaults: d });
-      const at = `sheet ${RD.sheetNo} row ${RD.rowNo}`; RD.seen.set(V.normId(rec.idNo).value, at);
+      rec.cid = D.uuid();
+      await D.outbox.add([rec], { source: 'admin', batchId: RD.batchId, sheetNo: RD.sheetNo, defaults: defaults() });
+      // online: wait for the server's verdict so a duplicate or invalid record is reported while the form is still filled
+      if (D.net.online()) note('Checking with the server…', '');
+      const form = $('#re'); if (form && D.net.online()) form.inert = true; // nothing typed now may be wiped by the reply
+      let verdict;
+      try { verdict = await D.outbox.settle(rec.cid, 12000); } finally { if (form) form.inert = false; }
+      if (verdict && (verdict.status === 'duplicate' || verdict.status === 'rejected')) {
+        const p = D.syncProblem(verdict);
+        await D.outbox.remove(verdict.cid);
+        if (verdict.status === 'duplicate') setErr('idNo', 'Already registered');
+        else (verdict.result.errors || []).forEach(x => setErr(x.f, x.m));
+        note(`<b>Not saved.</b> ${esc(p.what)}<br>➜ ${esc(p.todo)}`, 'r');
+        D.toast(verdict.status === 'duplicate' ? 'Already on file' : 'The server rejected this record', true);
+        const el = fld('idNo'); el && el.focus(); return;
+      }
+      const at = `sheet ${RD.sheetNo} row ${RD.rowNo}`; RD.seen.set(nid, at);
       const warns = r.warnings.filter(w => w.c !== 'phone_missing').map(w => w.m);
       let msg = `Saved ✓ ${at}`;
       if (RD.fix) { RD.sheetNo = RD.fix.sheet; RD.rowNo = RD.fix.row; RD.fix = null; RD.batchId = ''; }
@@ -183,20 +200,21 @@
       else RD.rowNo++;
       blank(); putPos();
       note(warns.length ? esc(warns.join(' · ')) : '', 'y');
-      D.toast(msg + (D.net.online() ? '' : ' · will send when online'));
+      D.toast(verdict && verdict.status === 'synced' ? msg : msg.replace('Saved ✓', 'Queued') + ' · will send and be checked when the connection allows');
       const t = fld('idNo'); t && t.focus();
     } finally { RD.busy = false; const b = $('#re_save'); if (b) b.disabled = false; }
   });
   D.act('fixItem', async el => {       // load a rejected entry back into the form so it can be corrected and re-saved
     const it = (await D.outbox.list()).find(x => x.cid === el.dataset.cid); if (!it || !it.payload || !it.payload.idNo) return;
+    if (D.curPath !== '/admin/register') return;
     if (FIELDS.some(f => f !== 'wardCode' && gv(f)) && !confirm('Replace what you are typing with this entry?')) return;
     const p = it.payload; if (!RD.fix) RD.fix = { sheet: RD.sheetNo, row: RD.rowNo };
     await D.outbox.remove(it.cid); RD.seen.delete(V.normId(p.idNo).value);
     blank(); ['idNo', 'surname', 'otherNames', 'dob', 'sex', 'phone', 'pwd'].forEach(f => sv(f, p[f]));
     if (p.wardCode && p.wardCode !== RD.wardCode) { sv('wardCode', p.wardCode); const dt = $('#re_ward'); if (dt) dt.open = true; }
     if (p.sheetNo) RD.sheetNo = p.sheetNo; if (p.rowNo) RD.rowNo = Math.min(ROWS, p.rowNo); RD.batchId = ''; putPos();
-    const errs = it.result && it.result.errors ? it.result.errors.map(x => x.m).join('; ') : '';
-    note(`Fixing ${esc(it.label || 'entry')}${errs ? ': ' + esc(errs) : ''}. Save to resend, or Clear to cancel.`, 'r');
+    const pr = D.syncProblem(it);
+    note(`Fixing ${esc(it.label || 'entry')}${pr ? ': ' + esc(pr.what) + '<br>➜ ' + esc(pr.todo) : ''}<br>Save to resend, or Clear to cancel.`, 'r');
     const t = fld('idNo'); t && t.focus();
   });
 

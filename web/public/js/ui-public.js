@@ -62,8 +62,9 @@
     if (J.step === 'signin' || !J.step) return `${stepper(1)}<div class="card glow c"><h2 style="margin-top:0">Join Skiza ${esc(D.geo.scopeName().replace(/ (Constituency|County)$/i, ''))}</h2><p class="mut">Sign in with your Google account to start. We never post anything for you.</p><div class="mt"><button class="gbtn" data-act="gsign">${GBTN} Continue with Google</button></div>${D.config.mode === 'demo' ? '<p class="mut sm mt">Demo: a pretend Google chooser opens. To see a match, then use ID 30000001 and date of birth 15/03/1992.</p>' : ''}</div>`;
     if (J.step === 'staff') return `<div class="card note">You are signed in as party staff (${esc(D.role())}). Staff accounts do not join as members. <a href="#/admin">Go to admin</a>.</div>`;
     if (J.step === 'id') return `${stepper(2)}<div class="card"><h2 style="margin-top:0">Confirm your identity</h2><p class="mut">If the party already has you on its register, we will link your account. Otherwise we will take you through a short form.</p>
-      <label class="f">National ID number</label><input id="j_id" inputmode="numeric" autocomplete="off" maxlength="9" placeholder="e.g. 30000001" value="${esc(J.idNo)}">
-      <label class="f">Date of birth</label><input id="j_dob" inputmode="numeric" placeholder="dd/mm/yyyy" maxlength="10" data-input="maskDob" value="${esc(J.dob)}">
+      <label class="f">National ID number</label><input id="j_id" inputmode="numeric" autocomplete="off" maxlength="10" placeholder="e.g. 30000001" value="${esc(J.idNo)}">
+      <label class="f">Date of birth</label><input id="j_dob" inputmode="numeric" placeholder="ddmmyyyy or yyyy" maxlength="10" data-input="maskDob" value="${esc(J.dob)}">
+      <label class="f">Last 4 digits of your mobile ${D.state.flags && D.state.flags.requirePhoneLast4 ? '' : '(needed if the party only has your birth year)'}</label><input id="j_l4" inputmode="numeric" autocomplete="off" maxlength="4" placeholder="e.g. 5678" value="${esc(J.last4 || '')}">
       ${J.msg ? `<div class="note r mt">${esc(J.msg)}</div>` : ''}<button class="btn pri big mt" style="width:100%" data-act="doReconcile" ${J.busy ? 'disabled' : ''}>${J.busy ? 'Checking…' : 'Continue'}</button>
       <p class="mut sm mt">Your ID and date of birth are stored encrypted and are only used to keep one record per person.</p></div>`;
     if (J.step === 'form') return `${stepper(2)}<div class="card"><h2 style="margin-top:0">Tell us about you</h2><div class="note g">We could not find you on the party register, so let us register you now.</div>${formFields(J.rec, J.errs)}
@@ -75,14 +76,15 @@
   function formFields(r, e) {
     const w = r.wardCode ? D.geo.ward(r.wardCode) : null, fe = k => e[k] ? `<div class="rowmsg">${esc(e[k])}</div>` : '';
     return `<div class="g2" style="margin-top:0"><div><label class="f">Surname</label><input id="f_surname" value="${esc(r.surname || '')}" autocomplete="family-name">${fe('surname')}</div><div><label class="f">Other names</label><input id="f_other" value="${esc(r.otherNames || '')}" autocomplete="given-name">${fe('otherNames')}</div></div>
-    <div class="g2"><div><label class="f">ID number</label><input id="f_id" inputmode="numeric" maxlength="9" value="${esc(r.idNo || '')}">${fe('idNo')}</div><div><label class="f">Date of birth</label><input id="f_dob" inputmode="numeric" placeholder="dd/mm/yyyy" maxlength="10" data-input="maskDob" value="${esc(r.dob || '')}">${fe('dob')}</div></div>
+    <div class="g2"><div><label class="f">ID number</label><input id="f_id" inputmode="numeric" maxlength="10" value="${esc(r.idNo || '')}">${fe('idNo')}</div><div><label class="f">Date of birth</label><input id="f_dob" inputmode="numeric" placeholder="ddmmyyyy or yyyy" maxlength="10" data-input="maskDob" value="${esc(r.dob || '')}">${fe('dob')}</div></div>
     <div class="g2"><div><label class="f">Sex</label><select id="f_sex"><option value="">Select</option><option value="F" ${r.sex === 'F' ? 'selected' : ''}>Female</option><option value="M" ${r.sex === 'M' ? 'selected' : ''}>Male</option></select>${fe('sex')}</div><div><label class="f">Mobile number</label><input id="f_phone" inputmode="tel" placeholder="07XX XXX XXX" value="${esc(r.phone || '')}">${fe('phone')}</div></div>
     <div class="g2"><div><label class="f">Ward</label><select id="f_ward" data-change="fwardChange"><option value="">Select ward</option>${D.geo.wards().map(x => `<option value="${x.code}" ${r.wardCode === x.code ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>${fe('ward')}</div><div><label class="f">Village / estate (optional)</label><select id="f_village">${villOpts(w, r.village)}</select></div></div>
     <label class="row mt" style="gap:8px"><input type="checkbox" id="f_pwd" style="width:auto" ${r.pwd ? 'checked' : ''}><span class="mut">I am a person living with a disability (optional)</span></label>`;
   }
   const villOpts = (w, cur) => `<option value="">${w ? 'Select (optional)' : 'Pick a ward first'}</option>${(w ? w.villages : []).map(v => `<option ${cur === v ? 'selected' : ''}>${esc(v)}</option>`).join('')}`;
   D.act('fwardChange', el => { const w = D.geo.ward(el.value); D.$('#f_village').innerHTML = villOpts(w, ''); });
-  D.act('maskDob', el => { const d = el.value.replace(/\D/g, '').slice(0, 8); el.value = d.length > 4 ? `${d.slice(0, 2)}/${d.slice(2, 4)}/${d.slice(4)}` : d.length > 2 ? `${d.slice(0, 2)}/${d.slice(2)}` : d; });
+  // Slashes are added only once all 8 digits are in, so a birth year alone (1990) can be typed.
+  D.act('maskDob', el => { const v = el.value.replace(/[^\d\/.\-]/g, '').slice(0, 10); el.value = /^\d{8}$/.test(v) ? `${v.slice(0, 2)}/${v.slice(2, 4)}/${v.slice(4)}` : v; });
   function doneHTML() {
     const me = J.profile; if (!me) return '';
     const r = P.rankFor(me.pts), link = shareLink(me.rc);
@@ -94,15 +96,15 @@
   }
   D.act('gsign', async () => { try { await D.backend.signInGoogle(); await initJoin(); D.render(); } catch (e) { D.toast('Sign-in failed. Ref ' + D.errRef(e), true); } });
   D.act('doReconcile', async () => {
-    J.idNo = val('j_id').trim(); J.dob = val('j_dob').trim(); J.msg = '';
+    J.idNo = val('j_id').trim(); J.dob = val('j_dob').trim(); J.last4 = val('j_l4').replace(/\D/g, '').slice(0, 4); J.msg = '';
     const id = V.normId(J.idNo).value, d = V.parseDob(J.dob);
     D.log('join', 'reconcile: submit', { idDigits: id.length, dobParsed: !!d });
     if (!/^\d{7,10}$/.test(id)) { D.warn('join', 'reconcile: blocked locally, ID must be 7-10 digits'); J.msg = 'ID number must be 7 to 10 digits.'; return D.render(); }
-    if (!d) { D.warn('join', 'reconcile: blocked locally, DOB did not parse'); J.msg = 'Please enter your date of birth as dd/mm/yyyy.'; return D.render(); }
+    if (!d) { D.warn('join', 'reconcile: blocked locally, DOB did not parse'); J.msg = 'Please enter your date of birth as ddmmyyyy, or just the year.'; return D.render(); }
     J.busy = true; D.render();
     const t0 = performance.now();
     try {
-      const r = await D.backend.reconcile({ idNo: id, dob: d });
+      const r = await D.backend.reconcile({ idNo: id, dob: d, last4: J.last4 });
       D.log('join', `reconcile: server status=${r.status} in ${Math.round(performance.now() - t0)}ms`);
       if (r.status === 'merged') { J.profile = r.profile; J.merged = true; J.step = 'done'; }
       else if (r.status === 'help') { J.msg = 'This ID needs help from a party officer. Please visit your ward office.'; }

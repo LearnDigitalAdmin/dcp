@@ -6,7 +6,7 @@
 window.DCP = window.DCP || {};
 DCP.config = {
   mode: 'live',                       // 'live' = Firebase backend, 'demo' = local simulation (set by the demo build)
-  version: '0.1.0',
+  version: '0.2.0',                 // keep in step with the ?v= in index.html and sw.js
   scope: { level: 'constituency', code: '168' },   // or { level:'county', code:'032' } or { level:'national' }
   brand: { logo: 'assets/brand/dcp-logo.png', party: 'DEMOCRACY FOR THE CITIZENS PARTY', slogan: 'SKIZA WAKENYA' },
   apiBase: '/api',

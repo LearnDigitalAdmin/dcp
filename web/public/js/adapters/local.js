@@ -9,7 +9,7 @@
   const SUR = 'KAMAU MWANGI NJOROGE KARIUKI MAINA GITHINJI WAWERU KIMANI MUTUA OTIENO OCHIENG ODHIAMBO KIPROTICH KOECH LEKISHON MUSYOKA WAFULA BARASA ABDI HASSAN KIRUI NDUNGU CHEGE'.split(' ');
   const GIV = 'JOHN MARY PETER JANE GRACE DAVID FAITH JOSEPH ESTHER SAMUEL LUCY JAMES ANN BRIAN MERCY KEVIN WANJIRU NJERI WAMBUI ACHIENG AKINYI CHEBET NASERIAN TABITHA PAUL SIMON NANCY IRENE'.split(' ');
   const REGS = ['Faith W.', 'Kevin O.', 'Naserian L.', 'Brian K.', 'Mercy A.', 'Peter M.'];
-  const DEF_FLAGS = { lockdown: false, readOnly: false, kill: { selfRegister: false, adminRegister: false, import: false, signIn: false, referrals: false, points: false, publicStats: false, bigScreen: false, polls: false, voting: false, results: false, resultsPublic: false, uploads: false, export: false }, isNomCampaign: false, nominationDate: '2027-05-08', electionDate: '2027-08-10', target: 20000, requirePhoneLast4: false, liveBoost: false };
+  const DEF_FLAGS = { lockdown: false, readOnly: false, kill: { selfRegister: false, adminRegister: false, import: false, signIn: false, referrals: false, points: false, publicStats: false, bigScreen: false, polls: false, voting: false, results: false, resultsPublic: false, uploads: false, export: false, aspirants: false, aspirantEdit: false }, isNomCampaign: false, nominationDate: '2027-05-08', electionDate: '2027-08-10', target: 20000, requirePhoneLast4: false, liveBoost: false };
 
   let M = [], idx = new Map(), added = [], users = [], me = null, simT = null, flagsC = null;
   const geo = () => D.geo;
@@ -57,6 +57,34 @@
     if (f.from && m.regDate < f.from) return false; if (f.to && m.regDate > f.to) return false;
     return true;
   }
+
+  const AS = S.aspirant;
+  const LIVE_NEEDS = 'A public profile needs a photo and at least one manifesto point. Replace it, or ask HQ to deactivate first.';
+  const DEF_ADMINS = [{ email: 'amina.special@example.org', role: 'special', status: 'active', claimed: true }, { email: 'wanjiru.agent@example.org', role: 'agent', status: 'active', claimed: false }, { email: 'candidate@example.org', name: 'Demo aspirant agent', role: 'candidate', status: 'active', claimed: true, aid: null }];
+  const admins = () => D.store.get('admins', DEF_ADMINS.map(a => ({ ...a })));
+  const saveAdmins = l => D.store.set('admins', l);
+  const asps = () => D.store.get('aspirants', {});
+  const saveAsps = o => D.store.set('aspirants', o);
+  const pubOpen = () => { const f = flags(); if (f.kill.aspirants || f.lockdown) throw err('FEATURE_OFF', 503, 'Aspirant pages are paused by HQ'); };
+  function actor() {
+    const role = D.role(); if (!['root', 'special', 'candidate'].includes(role)) throw err('FORBIDDEN', 403, 'Not allowed');
+    if (role !== 'candidate') return { role };
+    const email = D.state.session.email, x = admins().find(a => a.email === email);
+    if (!x || x.status !== 'active' || x.role !== 'candidate') throw err('FORBIDDEN', 403, 'Your agent access is not active');
+    return { role, email, aid: x.aid || null };
+  }
+  function writable(act) { const f = flags(); if (act.role !== 'root' && (f.lockdown || f.readOnly || (act.role === 'candidate' && f.kill.aspirantEdit))) throw err('FEATURE_OFF', 503, 'Editing is paused by HQ'); }
+  function openAsp(aid, action) {
+    const act = actor(), a = asps()[aid]; if (!a) throw err('NOT_FOUND', 404, 'Aspirant not found');
+    act.isEditor = act.role === 'candidate' && a.editor === act.email;
+    if (!AS.can(act, action, aid)) throw err('FORBIDDEN', 403, action === 'edit' && act.aid === aid ? 'Only the editing agent can change this profile' : 'Not allowed');
+    return { a, act };
+  }
+  function change(aid, ver, patch, what) {
+    const all = asps(), a = all[aid]; if (ver != null && a.ver !== +ver) throw err('STALE', 409, 'Someone else changed this profile. Reload it and apply your change again.');
+    Object.assign(a, patch, { ver: a.ver + 1, updatedMs: Date.now() }); saveAsps(all); audit(what, aid.slice(0, 8)); return a.ver;
+  }
+  const agentsOf = (aid, editor) => admins().filter(x => x.aid === aid).map(x => ({ email: x.email, name: x.name || '', status: x.status, claimed: !!x.claimed, editor: x.email === editor }));
 
   const B = {
     mode: 'demo',
@@ -119,11 +147,12 @@
     },
     subscribe(cb) { const f = () => cb(); D.bus.on('data', f); return () => {}; },
     /* ---- member journeys ---- */
-    async reconcile({ idNo, dob }) {
+    async reconcile({ idNo, dob, last4 }) {
       await lat(); const fl = flags(); if (fl.kill.selfRegister || fl.lockdown) throw err('FEATURE_OFF', 503, 'Registration is paused by HQ');
       const id = V.normId(idNo).value, d = V.parseDob(dob); if (!/^\d{7,10}$/.test(id) || !d) throw err('BAD_REQUEST', 400, 'Check your ID number and date of birth');
       const m = idx.get(id);
-      if (!m || m.status !== 'active' || m.dob !== d) return { status: 'no_match' };
+      if (!m || m.status !== 'active' || !V.dobMatches(m.dob, d)) return { status: 'no_match' };
+      if ((fl.requirePhoneLast4 || (m.dob.length === 4 && m.phone)) && m.phone.slice(-4) !== String(last4 || '')) return { status: 'no_match' };
       if (m.uid && m.uid !== D.state.session.uid) return { status: 'help' };
       m.uid = D.state.session.uid; m.linkedAt = Date.now();
       if (!added.find(a => a.id === m.id)) added.push(m); persist();
@@ -170,7 +199,7 @@
         const r = V.validateMember(it, { geo: geo(), defaults: meta.defaults || {} });
         if (!r.ok) { results.push({ cid: it.cid, status: 'invalid', errors: r.errors }); continue; }
         const ex = idx.get(r.value.idNo);
-        if (ex) { results.push(ex.cid && ex.cid === it.cid ? { cid: it.cid, status: 'ok', replayed: true } : { cid: it.cid, status: 'duplicate', existing: { wardCode: ex.wardCode, regDate: ex.regDate, source: ex.source, linked: !!ex.uid } }); continue; }
+        if (ex) { results.push(ex.cid && ex.cid === it.cid ? { cid: it.cid, status: 'ok', replayed: true } : { cid: it.cid, status: 'duplicate', existing: { name: dn(ex), wardCode: ex.wardCode, regDate: ex.regDate, source: ex.source, status: ex.status, linked: !!ex.uid } }); continue; }
         const m = { id: h53(r.value.idNo), cid: it.cid, ...r.value, source: meta.source || 'admin', registrar: reg, batchId: meta.batchId || null, sheetNo: it.sheetNo || meta.sheetNo || null, rowNo: it.rowNo || null, status: 'active', uid: null, createdAt: Date.now() };
         M.push(m); added.push(m); idx.set(m.idNo, m); ok++; results.push({ cid: it.cid, status: 'ok', warnings: r.warnings });
       }
@@ -206,15 +235,102 @@
       D.store.set('scope', level === 'county' ? { level: 'county', code: '032' } : { level: 'constituency', code: '168' });
       audit('root.setScope', level); location.reload();
     },
-    async listAdmins() { return D.store.get('admins', [{ email: 'amina.special@example.org', role: 'special', status: 'active', claimed: true }, { email: 'wanjiru.agent@example.org', role: 'agent', status: 'active', claimed: false }, { email: 'kamau.cand@example.org', role: 'candidate', status: 'active', claimed: true }]); },
-    async addAdmin(email, role) {
+    async listAdmins() { return admins().filter(a => D.role() === 'root' || a.role === 'candidate' || a.role === 'agent'); },
+    async addAdmin(email, role, extra) {
       const rolesBy = { root: ['special', 'candidate', 'agent'], special: ['candidate', 'agent'] }[D.role()] || [];
       if (!rolesBy.includes(role)) throw err('FORBIDDEN', 403, `You cannot add ${role}`);
       if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw err('BAD_REQUEST', 400, 'Valid email required');
-      const l = await B.listAdmins(); if (l.find(a => a.email === email.toLowerCase())) throw err('CONFLICT', 409, 'This email already has a role');
-      l.unshift({ email: email.toLowerCase(), role, status: 'active', claimed: false }); D.store.set('admins', l); audit('admins.add', role); return l;
+      email = email.toLowerCase();
+      const l = admins(); if (l.find(a => a.email === email)) throw err('CONFLICT', 409, 'This email already has a role');
+      l.unshift({ email, name: (extra && extra.name) || '', role, status: 'active', claimed: false, aid: null }); saveAdmins(l);
+      if (role === 'candidate' && extra && extra.aid) await B.aspirantAgent(extra.aid, email, 'attach');
+      audit('admins.add', role); return B.listAdmins();
     },
-    async setAdminStatus(email, status) { const l = await B.listAdmins(); const a = l.find(x => x.email === email); if (a) a.status = status; D.store.set('admins', l); audit('admins.status', status); return l; },
+    async setAdminStatus(email, status) { const l = admins(); const a = l.find(x => x.email === email); if (a) a.status = status; saveAdmins(l); audit('admins.status', status); return B.listAdmins(); },
+    async removeAdmin(email) {
+      if (D.role() !== 'root') throw err('FORBIDDEN', 403, 'Only root can remove');
+      const a = admins().find(x => x.email === email); if (a && a.aid) await B.aspirantAgent(a.aid, email, 'detach');
+      saveAdmins(admins().filter(x => x.email !== email)); audit('admins.remove', a && a.role); return B.listAdmins();
+    },
+    /* ---- aspirants (same rules as the server, from shared/aspirant.js) ---- */
+    async aspirants() { await lat(40); pubOpen(); return Object.entries(asps()).filter(([, a]) => a.status === 'active').map(([id, a]) => AS.card(id, a)).sort((x, y) => x.name.localeCompare(y.name)); },
+    async aspirant(id) { await lat(40); pubOpen(); const a = asps()[id]; if (!a || a.status !== 'active') throw err('NOT_FOUND', 404, 'Profile not available'); return AS.publicProfile(id, a, new Date().getFullYear()); },
+    photoUrl: x => (x.photoV && (asps()[x.aid] || {}).photo) || '',
+    async adminAspirants() {
+      await lat(40); const act = actor(), all = asps();
+      const rows = Object.entries(all).filter(([id]) => act.role !== 'candidate' || id === act.aid).map(([id, a]) => ({ ...AS.card(id, a), status: a.status, ver: a.ver, hasEditor: !!a.editor }));
+      return { rows, mine: act.aid || null };
+    },
+    async adminAspirant(aid) {
+      await lat(40); const { a, act } = openAsp(aid, 'view');
+      return { aspirant: { ...AS.publicProfile(aid, a, new Date().getFullYear()), status: a.status, ver: a.ver, wardCode: a.wardCode, memberName: a.name, photo: a.photo || '' }, agents: agentsOf(aid, a.editor), perms: { edit: AS.can(act, 'edit', aid), status: AS.can(act, 'status', aid), agents: AS.can(act, 'agents', aid), remove: AS.can(act, 'delete', aid) } };
+    },
+    async createAspirant(p) {
+      await lat(); const act = actor(); writable(act);
+      if (!AS.can(act, 'create')) throw err('CONFLICT', 409, 'You are already attached to an aspirant');
+      const P0 = AS.POSITIONS[p.position]; if (!P0) throw err('BAD_REQUEST', 400, 'Choose a position');
+      if (!AS.areas(geo(), p.position).some(x => x.code === p.areaCode)) throw err('BAD_REQUEST', 400, 'Choose the area for this position');
+      if (p.consent !== true) throw err('BAD_REQUEST', 400, 'Confirm that the aspirant agreed to a public profile');
+      const m = idx.get(V.normId(p.idNo).value), agent = act.role === 'candidate';
+      if (!m || m.status !== 'active' || (agent && !V.dobMatches(m.dob, V.parseDob(p.dob)))) throw err('BAD_REQUEST', 400, agent ? 'No active member matches that ID and date of birth' : 'No active member has that ID. Register them as a member first.');
+      const w = geo().ward(m.wardCode), where = { wardCode: m.wardCode, constCode: w.constCode, countyCode: w.countyCode };
+      if (!AS.livesIn(where, p.position, p.areaCode)) throw err('BAD_REQUEST', 400, 'This member is not registered in that area. Move their record first if it is wrong.');
+      if (P0.sex && m.sex !== P0.sex) throw err('BAD_REQUEST', 400, 'This position is reserved for women');
+      const name = AS.displayName(m.surname, m.otherNames), v = AS.validateProfile({ ...p.profile, ballotName: (p.profile || {}).ballotName || name });
+      if (!v.ok) throw err('BAD_REQUEST', 400, v.errors[0].m);
+      const aid = (h53(m.idNo, 11) + h53(m.idNo, 13) + '00000000000000000000').slice(0, 20), all = asps();
+      if (all[aid]) throw err('CONFLICT', 409, 'This member is already an aspirant');
+      all[aid] = { position: p.position, areaCode: p.areaCode, ...AS.areaCodes(geo(), p.position, p.areaCode), name, sex: m.sex, yob: +m.dob.slice(0, 4), ...v.value, manifesto: [], photoV: 0, photo: '', status: 'draft', editor: agent ? act.email : null, ver: 1, updatedMs: Date.now() };
+      saveAsps(all);
+      if (agent) { const l = admins(), me_ = l.find(x => x.email === act.email); me_.aid = aid; saveAdmins(l); }
+      audit('aspirants.create', p.position); return { aid };
+    },
+    async updateAspirant(p) {
+      await lat(); const { a, act } = openAsp(p.aid, 'edit'); writable(act);
+      const v = AS.validateProfile(p.profile); if (!v.ok) throw err('BAD_REQUEST', 400, v.errors[0].m);
+      const position = p.position || a.position, areaCode = p.areaCode || a.areaCode, patch = { ...v.value };
+      if (position !== a.position || areaCode !== a.areaCode) {
+        if (act.role === 'candidate') throw err('FORBIDDEN', 403, 'Ask HQ to change the position or area');
+        if (!AS.areas(geo(), position).some(x => x.code === areaCode)) throw err('BAD_REQUEST', 400, 'Choose a valid position and area');
+        Object.assign(patch, { position, areaCode }, AS.areaCodes(geo(), position, areaCode));
+      }
+      return { ver: change(p.aid, p.ver, patch, 'aspirants.update') };
+    },
+    async saveManifesto(aid, ver, items) {
+      await lat(); writable(openAsp(aid, 'edit').act);
+      const r = AS.validateManifesto(items, () => Math.random().toString(36).slice(2, 10).padEnd(8, '0')); if (!r.ok) throw err('BAD_REQUEST', 400, r.errors[0].m);
+      if (!r.value.length && asps()[aid].status === 'active') throw err('BAD_REQUEST', 400, LIVE_NEEDS);
+      return { ver: change(aid, ver, { manifesto: r.value }, 'aspirants.manifesto'), items: r.value };
+    },
+    async setAspirantPhoto(aid, ver, data) {
+      await lat(); writable(openAsp(aid, 'edit').act);
+      if (!data && asps()[aid].status === 'active') throw err('BAD_REQUEST', 400, LIVE_NEEDS);
+      const photoV = data ? Date.now() : 0;
+      return { ver: change(aid, ver, { photo: data || '', photoV }, 'aspirants.photo'), photoV };
+    },
+    async setAspirantStatus(aid, status) {
+      await lat(); const { a, act } = openAsp(aid, 'status'); writable(act);
+      if (status === 'active' && (!a.photoV || !a.manifesto.length)) throw err('BAD_REQUEST', 400, 'Add a photo and at least one manifesto point before activating');
+      return { status, ver: change(aid, null, { status }, 'aspirants.status') };
+    },
+    async aspirantAgent(aid, email, action) {
+      await lat(60); const { a, act } = openAsp(aid, 'agents'); writable(act);
+      const l = admins(), x = l.find(y => y.email === email.toLowerCase()), all = asps();
+      if (action === 'attach') {
+        if (!x || x.role !== 'candidate') throw err('BAD_REQUEST', 400, 'That email is not an aspirant agent. Add them under Team first.');
+        if (x.aid && x.aid !== aid) throw err('CONFLICT', 409, 'This agent already works for another aspirant');
+        x.aid = aid; if (!a.editor) all[aid].editor = x.email;
+      } else if (action === 'detach') { if (x && x.aid === aid) x.aid = null; if (a.editor === email) all[aid].editor = null; }
+      else { if (!x || x.aid !== aid || x.status !== 'active') throw err('BAD_REQUEST', 400, 'Pick an active agent of this aspirant'); all[aid].editor = x.email; }
+      all[aid].ver++; saveAdmins(l); saveAsps(all); audit('aspirants.agent.' + action, aid.slice(0, 8));
+      return { agents: agentsOf(aid, all[aid].editor), ver: all[aid].ver };
+    },
+    async deleteAspirant(aid, confirm) {
+      await lat(); const { a } = openAsp(aid, 'delete');
+      if (String(confirm || '').trim().toLowerCase() !== a.ballotName.toLowerCase()) throw err('BAD_REQUEST', 400, 'Type the aspirant\'s name exactly to confirm');
+      const all = asps(); delete all[aid]; saveAsps(all);
+      const l = admins(); l.forEach(x => { if (x.aid === aid) x.aid = null; }); saveAdmins(l); audit('aspirants.delete', a.ballotName); return { ok: true };
+    },
     async addVillage(wardCode, name) { name = V.normVillage(name); if (!name) throw err('BAD_REQUEST', 400, 'Name required'); geo().addVillage(wardCode, name); const l = D.store.get('villages', []); l.push([wardCode, name]); D.store.set('villages', l); audit('geo.addVillage', name); },
     async logs() { return { audit: D.store.get('audit', []), errors: D.store.get('errors', []) }; },
     logError(e) { const l = D.store.get('errors', []); l.unshift({ t: Date.now(), role: D.role(), ...e }); D.store.set('errors', l.slice(0, 50)); },

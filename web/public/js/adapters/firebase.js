@@ -34,6 +34,7 @@
         if (method === 'POST') D.log('api', `<- ${tag} HTTP ${r.status} in ${ms}ms ref=${xref}`, j && j.status ? { status: j.status } : undefined);
         return j;
       } catch (e) {
+        if (e.code === 'REAUTH_REQUIRED' && !o.reauthed) { D.toast('Confirm it is you: sign in again'); await B.signInGoogle(); return api(path, body, { ...o, reauthed: true }); }
         if (e.status) throw e;                               // server answered: do not blindly retry
         D.err('api', `${tag} attempt ${i + 1} failed before any server answer (offline, DNS, CSP, extension or Cloudflare block)`, e);
         if (i >= (o.retries == null ? 2 : o.retries)) throw mkErr('No connection', { code: 'NETWORK' });
@@ -77,7 +78,9 @@
     if (!u) { D.log('session', 'no Firebase user'); D.store.del('sess'); D.state.session = null; D.bus.emit('session'); return null; }
     let t; try { t = await u.getIdTokenResult(!!forceToken); }
     catch (e) { const c = D.store.get('sess', null); if (c && c.uid === u.uid && Date.now() - c.ts < 30 * 864e5) { D.state.session = { role: c.role, uid: c.uid, email: c.email, name: c.name }; D.bus.emit('session'); return D.state.session; } throw e; } // offline + token expired: UI keeps the last verified role; the server still enforces every write
-    if (!t.claims.role) { try { const c = await api('/auth/claim', {}); if (c.refresh) t = await u.getIdTokenResult(true); } catch (e) { D.log('session', `/auth/claim gave no role (${e.code || e.message}); treating as plain member`); } }
+    // an ordinary member is remembered for 10 minutes so every page load does not cost a database read
+    let known = false; try { const x = JSON.parse(sessionStorage.getItem('dcp.member') || 'null'); known = !!x && x.u === u.uid && Date.now() - x.t < 600000; } catch (e) { /* ignore */ }
+    if (!t.claims.role && !known) { try { const c = await api('/auth/claim', {}); if (c.refresh) t = await u.getIdTokenResult(true); else sessionStorage.setItem('dcp.member', JSON.stringify({ u: u.uid, t: Date.now() })); } catch (e) { D.log('session', `/auth/claim gave no role (${e.code || e.message}); treating as plain member`); } }
     D.state.session = { role: t.claims.role || 'member', uid: u.uid, email: u.email, name: u.displayName || u.email };
     D.store.set('sess', Object.assign({ ts: Date.now() }, D.state.session));
     D.log('session', `signed in as role=${D.state.session.role}`);
@@ -122,13 +125,15 @@
     async signInGoogle() {
       const f = await sdk(); await loadScript('https://accounts.google.com/gsi/client');
       return new Promise((res, rej) => {
-        window.google.accounts.id.initialize({ client_id: C.googleClientId, callback: async r => { try { await f.au.signInWithCredential(f.auth, f.au.GoogleAuthProvider.credential(r.credential)); D.closeModal(); res(await refreshSession(true)); } catch (e) { rej(e); } } });
+        let got = false;
+        window.google.accounts.id.initialize({ client_id: C.googleClientId, callback: async r => { got = true; try { sessionStorage.removeItem('dcp.member'); await f.au.signInWithCredential(f.auth, f.au.GoogleAuthProvider.credential(r.credential)); D.closeModal(); res(await refreshSession(true)); } catch (e) { rej(e); } } });
         const d = D.modal('<h3>Continue with Google</h3><div id="gbtn" class="mt"></div>');
+        d.addEventListener('close', () => { if (!got) rej(mkErr('Sign-in cancelled', { code: 'CANCELLED' })); }, { once: true });
         window.google.accounts.id.renderButton(d.querySelector('#gbtn'), { theme: 'outline', size: 'large', text: 'continue_with', shape: 'pill' });
       });
     },
     async demoRole() { /* not available live */ },
-    async signOut() { D.store.del('sess'); const f = await sdk(); await f.au.signOut(f.auth); },
+    async signOut() { D.store.del('sess'); sessionStorage.removeItem('dcp.member'); const f = await sdk(); await f.au.signOut(f.auth); },
     async flags() { return (await api('/public/flags', null, { method: 'GET', auth: false })).flags; },
     async stats(f) { return shape(await api('/public/stats', null, { method: 'GET', auth: false }), f || {}); },
     async leaders(f) {
@@ -158,7 +163,20 @@
     async setFlags(patch) { const j = await api('/root/flags/set', { patch }); D.state.flags = j.flags; return j.flags; },
     async setScope(level) { await B.setFlags({ scope: level === 'county' ? { level: 'county', code: '032' } : { level: 'constituency', code: '168' } }); location.reload(); },
     async listAdmins() { return (await api('/admin/admins/list', {})).rows; },
-    async addAdmin(email, role) { await api('/admin/admins/add', { email, role }); return B.listAdmins(); },
+    async addAdmin(email, role, extra) { await api('/admin/admins/add', { email, role, ...(extra || {}) }); return B.listAdmins(); },
+    async removeAdmin(email) { await api('/admin/admins/remove', { email }); return B.listAdmins(); },
+    async aspirants() { return (await api('/public/aspirants', null, { method: 'GET', auth: false })).rows; },
+    async aspirant(id) { return (await api('/public/aspirant?id=' + encodeURIComponent(id), null, { method: 'GET', auth: false })).aspirant; },
+    photoUrl: x => (x.photoV ? `${C.apiBase}/public/aspirant-photo?id=${x.aid}&v=${x.photoV}` : ''),
+    async adminAspirants() { return api('/admin/aspirants/list', {}); },
+    async adminAspirant(aid) { return api('/admin/aspirants/get', { aid }); },
+    async createAspirant(p) { return api('/admin/aspirants/create', p, { retries: 0 }); },
+    async updateAspirant(p) { return api('/admin/aspirants/update', p, { retries: 0 }); },
+    async saveManifesto(aid, ver, items) { return api('/admin/aspirants/manifesto', { aid, ver, items }, { retries: 0 }); },
+    async setAspirantPhoto(aid, ver, data) { return api('/admin/aspirants/photo', { aid, ver, data }, { retries: 0 }); },
+    async setAspirantStatus(aid, status) { return api('/admin/aspirants/status', { aid, status }); },
+    async aspirantAgent(aid, email, action) { return api('/admin/aspirants/agents', { aid, email, action }); },
+    async deleteAspirant(aid, confirm) { return api('/admin/aspirants/delete', { aid, confirm }, { retries: 0 }); },
     async setAdminStatus(email, status) { await api('/admin/admins/status', { email, status }); return B.listAdmins(); },
     async addVillage(wardCode, name) { await api('/admin/geo/add-village', { wardCode, name }); D.geo.addVillage(wardCode, name); },
     async logs() { const [a, e] = await Promise.all([api('/root/logs/audit', {}), api('/root/logs/errors', {})]); return { audit: a.rows.map(r => ({ t: r.t, role: r.role, action: r.action, target: r.target })), errors: e.rows.map(r => ({ t: r.t, ref: r.ref, role: r.role, route: r.route, message: r.msg })) }; },

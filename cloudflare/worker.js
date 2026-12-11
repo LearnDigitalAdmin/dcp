@@ -19,9 +19,12 @@ export default {
     const init = { method: request.method, headers, redirect: 'manual' };
     if (request.method !== 'GET' && request.method !== 'HEAD') init.body = request.body;
 
-    // Edge-cache only anonymous live numbers (15 s), as designed in CONTRACT.md.
+    // Edge-cache only anonymous public reads. Photos are versioned by URL and keep the origin's longer lifetime;
+    // errors are never held for long.
     if (request.method === 'GET' && url.pathname.startsWith('/api/public/')) {
-      init.cf = { cacheEverything: true, cacheTtl: 15 };
+      init.cf = url.pathname === '/api/public/aspirant-photo'
+        ? { cacheEverything: true, cacheTtlByStatus: { '200-299': 3600, '300-599': 0 } }
+        : { cacheEverything: true, cacheTtl: 15 };
     }
 
     return fetch(new Request(env.API_ORIGIN + url.pathname + url.search, init));

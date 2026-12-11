@@ -80,7 +80,7 @@ async function registerBatch(ctx, body) {
       if (!isExists(e)) throw e;
       const ex = (await col().doc(h).get()).data() || {};
       if (ex.cid && ex.cid === it.cid) results.push({ cid: it.cid, status: 'ok', replayed: true }); // retry of a record whose first ack was lost
-      else results.push({ cid: it.cid, status: 'duplicate', existing: { wardCode: ex.wardCode, regDate: ex.regDate, source: ex.source, linked: !!ex.uid } });
+      else results.push({ cid: it.cid, status: 'duplicate', existing: { name: ex.surname ? displayName(ex) : '', wardCode: ex.wardCode, regDate: ex.regDate, source: ex.source, status: ex.status, linked: !!ex.uid } });
     }
   }));
   const ok = results.filter(r => r.status === 'ok' && !r.replayed).length;
@@ -157,10 +157,16 @@ async function reconcile(ctx, body) {
   const id = V.normId(body.idNo).value, dob = V.parseDob(body.dob);
   if (!/^\d{7,10}$/.test(id) || !dob) throw E.badRequest('Check your ID number and date of birth');
   const h = idHash(id), ref = col().doc(h), c = cipher();
+  await enforce(`reconid:${h.slice(0, 32)}`, 10, 86400); // caps guessing against one ID across many Google accounts
   const snap = await ref.get(), m = snap.data();
-  let okDob = false;
-  if (snap.exists && m.status === 'active') { try { okDob = safeEqual(c.decrypt(m.dobEnc, h), dob); } catch (e) { okDob = false; } }
-  if (okDob && flags.requirePhoneLast4) { try { okDob = safeEqual(c.decrypt(m.phoneEnc, h).slice(-4), String(body.last4 || '')); } catch (e) { okDob = false; } }
+  let okDob = false, yearOnly = false;
+  if (snap.exists && m.status === 'active') {
+    try { const stored = c.decrypt(m.dobEnc, h); yearOnly = stored.length === 4; okDob = V.dobMatches(stored, dob); } catch (e) { okDob = false; }
+  }
+  // A birth year is easy to guess, so a year-only record also needs the registered phone's last 4 digits (when one is on file).
+  if (okDob && (flags.requirePhoneLast4 || (yearOnly && m.phoneEnc))) {
+    try { okDob = safeEqual(c.decrypt(m.phoneEnc, h).slice(-4), String(body.last4 || '')); } catch (e) { okDob = false; }
+  }
   t('lookup done', { recordFound: snap.exists, dobMatch: okDob });  // booleans only; the client still gets one generic answer
   if (!okDob) return { status: 'no_match' };            // same answer for "no record" and "wrong DOB": no enumeration oracle
   if (m.uid && m.uid !== user.uid) return { status: 'help' };

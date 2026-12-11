@@ -41,6 +41,8 @@
       "g": { "all": { ".indexOn": ".value" } }
     },
 
+    "aspIdx": {},
+    "aspPub": {},
     "refs": {},
     "pend": {},
     "cap": {},

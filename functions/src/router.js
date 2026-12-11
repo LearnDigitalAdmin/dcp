@@ -14,12 +14,25 @@ const adminH = require('./handlers/admin');
 const rootH = require('./handlers/root');
 const pub = require('./handlers/public');
 const meH = require('./handlers/me');
+const asp = require('./handlers/aspirants');
 
 // auth: 'none' | 'user' (any signed-in) ; roles are enforced inside handlers; strict = check token revocation
 const ROUTES = {
   'GET /public/stats': { h: pub.stats, auth: 'none', cache: 'public, max-age=5, s-maxage=15, stale-while-revalidate=30' },
   'GET /public/flags': { h: pub.flags, auth: 'none', cache: 'public, max-age=10, s-maxage=20' },
   'POST /public/leaders': { h: pub.leaders, auth: 'none' },
+  'GET /public/aspirants': { h: asp.publicList, auth: 'none', cache: 'public, max-age=30, s-maxage=60' },
+  'GET /public/aspirant': { h: asp.publicOne, auth: 'none', cache: 'public, max-age=30, s-maxage=60' },
+  'GET /public/aspirant-photo': { h: asp.publicPhoto, auth: 'none', cache: 'public, max-age=3600, s-maxage=3600' },
+  'POST /admin/aspirants/list': { h: asp.list, auth: 'user', strict: true },
+  'POST /admin/aspirants/get': { h: asp.get, auth: 'user', strict: true },
+  'POST /admin/aspirants/create': { h: asp.create, auth: 'user', strict: true },
+  'POST /admin/aspirants/update': { h: asp.update, auth: 'user', strict: true },
+  'POST /admin/aspirants/manifesto': { h: asp.manifesto, auth: 'user', strict: true },
+  'POST /admin/aspirants/photo': { h: asp.photo, auth: 'user', strict: true },
+  'POST /admin/aspirants/status': { h: asp.status, auth: 'user', strict: true },
+  'POST /admin/aspirants/agents': { h: asp.agents, auth: 'user', strict: true },
+  'POST /admin/aspirants/delete': { h: asp.remove, auth: 'user', strict: true },
   'POST /me': { h: meH.me, auth: 'user' },
   'POST /me/checkin': { h: meH.checkin, auth: 'user' },
   'POST /member/reconcile': { h: members.reconcile, auth: 'user' },
@@ -32,6 +45,7 @@ const ROUTES = {
   'POST /admin/admins/add': { h: adminH.addAdmin, auth: 'user', strict: true },
   'POST /admin/admins/list': { h: adminH.listAdmins, auth: 'user', strict: true },
   'POST /admin/admins/status': { h: adminH.setAdminStatus, auth: 'user', strict: true },
+  'POST /admin/admins/remove': { h: adminH.removeAdmin, auth: 'user', strict: true },
   'POST /admin/geo/add-village': { h: adminH.addVillage, auth: 'user', strict: true },
   'POST /root/flags/set': { h: rootH.setFlags, auth: 'user', strict: true },
   'POST /root/flags/get': { h: rootH.getFlagsFull, auth: 'user', strict: true },
@@ -40,8 +54,8 @@ const ROUTES = {
   'POST /root/logs/audit': { h: rootH.listAudit, auth: 'user', strict: true },
   'POST /log/error': { h: clientError, auth: 'optional' }
 };
-// Reserved for later phases (see CONTRACT.md section 11): aspirants, editor, polls, primaries results.
-const LATER = [/^\/aspirants/, /^\/editor/, /^\/polls/, /^\/results/, /^\/stations/];
+// Reserved for later phases (see CONTRACT.md section 11): voices/editor posts, polls, primaries results.
+const LATER = [/^\/editor/, /^\/polls/, /^\/results/, /^\/stations/];
 
 async function clientError(ctx, body) {
   await enforce(`cerr:${ctx.ip}`, 20, 60);
@@ -59,7 +73,7 @@ async function handle(req, res) {
   const path = req.path.replace(/^\/api/, '').replace(/\/+$/, '') || '/';
   const key = `${req.method} ${path}`;
   const t0 = Date.now();
-  const ctx = { ref, route: key, ip: req.headers['cf-connecting-ip'] || req.ip || '', user: null, flags: null };
+  const ctx = { ref, route: key, ip: req.headers['cf-connecting-ip'] || req.ip || '', query: req.query || {}, user: null, flags: null };
   try {
     if (process.env.FUNCTIONS_EMULATOR !== 'true' && process.env.EDGE_REQUIRED === 'true') {
       const ek = secrets.EDGE_KEY.value();
@@ -76,6 +90,10 @@ async function handle(req, res) {
     const out = await r.h(ctx, body);
     // log state-changing calls (not the polled public reads or the client error beacon)
     if (req.method !== 'GET' && !key.startsWith('POST /public/') && key !== 'POST /log/error') logLine('INFO', `${key} 200 ${Date.now() - t0}ms ref=${ref}`, { ref, route: key, status: 200, ms: Date.now() - t0, uid: ctx.user ? ctx.user.uid : null, result: out && out.status });
+    if (out && out.raw) { // binary (aspirant photo)
+      res.set({ 'Content-Type': out.raw.type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': r.cache || 'no-store', 'Content-Security-Policy': "default-src 'none'" });
+      return res.status(200).send(out.raw.buf);
+    }
     return send(res, 200, out, r.cache, ref);
   } catch (e) {
     const err = e instanceof AppError ? e : Object.assign(new AppError(500, 'INTERNAL', 'Something went wrong'), { stack: e.stack, cause: e });

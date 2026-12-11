@@ -1,6 +1,6 @@
 # DCP "Skiza" Platform: Build Contract & Architecture
 
-Version 0.1 · 10 Dec 2026 · Pilot: Naivasha Constituency (Nakuru County) · Backend: Firebase + Google Cloud · Edge: Cloudflare Free
+Version 0.2 · 11 Dec 2026 · Pilot: Naivasha Constituency (Nakuru County) · Backend: Firebase + Google Cloud · Edge: Cloudflare Free
 
 > **How to read this document.** Sections 1–9 are binding architecture and security. Section 10 is the free-tier capacity plan. Section 11 specifies every module (Phase 1 is built in this repo; Phases 2–3 are specified so nothing built now has to be redone). Section 17 lists what is **not yet verified** and the decisions the party must still take. Items marked **[VERIFY]** depend on external facts that must be re-checked before go-live.
 
@@ -15,7 +15,7 @@ Version 0.1 · 10 Dec 2026 · Pilot: Naivasha Constituency (Nakuru County) · Ba
 | Phase | Content | Status in this repo |
 |---|---|---|
 | **1: Membership engine** (now) | Landing, Google sign-up, ID+DOB reconciliation, self-registration, admin register sheet (paper-form clone), Excel/CSV import, KPI dashboard, big-screen live view, offline outbox, roles, flags/kill switches, gamification (points, ranks, leaderboard, invite links), audit + error logs | Built. Demo runs standalone; backend written, **not yet run against emulators** |
-| **2: Candidates & voices** | Aspirants (MCA, MP), Editor module, opinion polls (hide-until-vote), voices to aspirants | Specified (§11); routes reserved (return 501) |
+| **2: Candidates & voices** | Aspirants and manifestos, then voices, opinion polls (hide-until-vote) | Patch 1 built: aspirants, agents, manifestos, public mini profiles (§11.5). Voices and polls specified; routes reserved (501) |
 | **3: Primaries & general-election results** | Party agents key results per polling station, live roll-ups, disputes, big-screen results; IEBC register & opponents | Specified (§11) |
 | **4: Delivery tracking** | Manifesto promises → projects → evidence → citizen feedback | Outline (§11.13) |
 
@@ -35,8 +35,11 @@ No admin can sign up. Every non-member role exists only as an **invite** created
 | **Download / export data** | ✔ (≤2000 rows/call, audited, step-up re-auth) | **✘ never** | – | – | – | – |
 | Add special admins | ✔ | – | – | – | – | – |
 | Add candidate agents, party agents | ✔ | ✔ | – | – | – | – |
-| Aspirants CRUD (Phase 2) | ✔ | ✔ | own aspirant only | – | – | – |
-| Manifesto / campaign content (Phase 2) | ✔ | ✔ | own aspirant only | – | – | – |
+| Create an aspirant | ✔ | ✔ | ✔ only if not yet attached | – | – | – |
+| Edit profile, photo, manifesto | ✔ | ✔ | editing agent only; other attached agents view | – | – | – |
+| Activate / deactivate; attach agents; choose editor | ✔ | ✔ | – | – | – | – |
+| **Delete an aspirant permanently** | ✔ (step-up) | – | – | – | – | – |
+| Remove a team member's role | ✔ | – | – | – | – | – |
 | Create opinion polls (Phase 2) | ✔ | ✔ | – | – | – | – |
 | Key results from assigned stations (Phase 3) | ✔ | ✔ | – | ✔ (assigned stations only) | – | – |
 | Verify / correct results (Phase 3) | ✔ | ✔ | – | – | – | – |
@@ -46,7 +49,7 @@ No admin can sign up. Every non-member role exists only as an **invite** created
 
 **Rules that are not negotiable**
 1. **Members have no admin access and no client write.** Their only writes are server-validated calls during their own registration (reconcile/self-register) and the small set of "my activity" calls (check-in, share click) that the server rate-limits and caps.
-2. **Candidate agent ↔ aspirant is strictly 1:1** (interpretation of "no more than one either way"). One agent per aspirant, one aspirant per agent; enforced by a unique `aid` on the invite and an `aid` claim. *Confirm with the party (§17).*
+2. **An aspirant may have many agents; an agent serves one aspirant; exactly one agent (the editor) may change the profile.** The aspirant must be an existing active member of the area contested. Assignment lives on the invite (`aid`) and the aspirant (`editor`) and is read on every call, not from token claims.
 3. A party agent is either a stand-alone invite or a candidate agent with the `pa` claim added by root/special ("assign or update a candidate agent as party agent"). Station assignment is a list of station ids stored on the invite and copied to claims as `stn` (max 5 per agent so claims stay <1 KB; otherwise looked up from RTDB `adm/agents/{uid}`).
 4. Special admins can create candidate/party agents, never other special admins and never root.
 5. Suspending an account: server clears claims, calls `revokeRefreshTokens`, and the API checks revocation on every admin route (`verifyIdToken(token, true)`).
@@ -172,7 +175,7 @@ Base `/api`. JSON in/out. `Authorization: Bearer <Firebase ID token>`. Every res
 
 **Register-batch result (per record):** `ok | duplicate{existing:{wardCode,regDate,source,linked}} | invalid{errors[{f,c,m}]}`; replaying the same `cid` returns `ok, replayed:true`.
 
-**Reconcile contract (anti-enumeration):** wrong ID and wrong DOB return the *same* `no_match`; max 5 attempts/uid/day; a record already linked to another uid returns generic `help` (never reveals who). Optional hardening flag `requirePhoneLast4` adds the last 4 digits of the registered phone as a third factor (recommended once volumes grow; ID+DOB are guessable by anyone who knows a person).
+**Reconcile contract (anti-enumeration):** wrong ID and wrong DOB return the *same* `no_match`; max 5 attempts/uid/day and 10/ID/day; a year-only record also requires the phone's last 4 digits when a phone is on file; a record already linked to another uid returns generic `help` (never reveals who). Optional hardening flag `requirePhoneLast4` adds the last 4 digits of the registered phone as a third factor (recommended once volumes grow; ID+DOB are guessable by anyone who knows a person).
 
 ## 8. Security design
 
@@ -227,7 +230,7 @@ Applies to **admin registration (sheet + import)**; the member self-register flo
 2. **Idempotency:** `cid` (UUID per record) is the dedupe key; the server answers `ok(replayed)` if it has seen it.
 3. **Sync engine:** triggers: save, `online` event, tab becomes visible, every 4 s while pending. Batches of 25. Exponential backoff with jitter (2 s → 5 min cap); `auth`/`paused` errors retry every 30 s without burning attempts.
 4. **Clear indication:** header chip *Online / Syncing · n waiting / Offline · n waiting / n need attention*; the register screen shows the saved/waiting/on-file/fix counters and per-record status; a banner explains offline mode.
-5. **Safety redundancies:** records stay on the device until the server acknowledges; after acknowledgement personal data is **wiped from the device** (only masked ID and name label remain for the screen); a rejected record keeps its data so it can be fixed; operators are told not to clear browser data while items are waiting. `navigator.storage.persist()` and a service-worker app shell are enabled in production so the app opens without a network.
+5. **Safety redundancies:** records stay on the device until the server acknowledges; an acknowledged record is **removed from the device and the list**; rejected and duplicate records keep their data until fixed or dismissed; operators are told not to clear browser data while items are waiting. `navigator.storage.persist()` and a service-worker app shell are enabled in production so the app opens without a network.
 6. **Validation is shared:** the same `shared/validate.js` runs in the browser (instant feedback offline) and on the server (authoritative).
 7. **Spotty links:** payloads are small (25 records ≈ 8 KB); no images in Phase 1; Phase 3 uploads photos separately and resumably.
 
@@ -257,8 +260,8 @@ Applies to **admin registration (sheet + import)**; the member self-register flo
 - Screen mirrors the paper form **"DCP Registration Form 2026"**: NO, ID NO, SURNAME, OTHERNAMES, DOB, SEX, REGDATE, COUNTY, CONSTITUENCY, WARD, MOBILENO, PWD; **18 rows per sheet** (sheet number recorded).
 - **Auto-populated / set at top:** registration date (today, editable), county & constituency (from the scope and the chosen ward), default ward and village. Per-row ward can be overridden.
 - Keyboard flow (Enter → next field), DOB auto-mask, inline validation, duplicate-ID-on-sheet detection, mobile card layout.
-- Validation rules (shared): ID 7–10 digits (OCR slips `O→0`, `I/l→1` auto-fixed and flagged); DOB many formats, age ≥18; sex M/F; phone → `+254…`; names upper-cased letters only; ward fuzzy-matched; village normalised.
-- Saves through the offline outbox (§9). Duplicate ID → "already on file", never overwritten.
+- Validation rules (shared): ID 7–10 digits (OCR slips `O→0`, `I/l→1` auto-fixed and flagged); DOB many formats, age ≥18; sex M/F; DOB also accepts `ddmmyyyy` or the birth year alone (stored as `YYYY`); phone → `+254…`; names upper-cased letters only; ward fuzzy-matched; village normalised.
+- Saves through the offline outbox (§9). Duplicate ID → "already on file" with who/where and the recommended action, never overwritten: online it is reported before the form clears, offline at sync.
 - **Adding a member does not create an account.** The record is `uid:null` until the person signs in and reconciles.
 
 ### 11.2 M1b Excel / CSV import *(Phase 1, built)*
@@ -275,8 +278,14 @@ Wizard: upload (.xlsx, .csv, .tsv; dependency-free parser, works offline) → ma
 KPIs: total, today (vs yesterday), 7 days, Google-linked %, youth (18–35) %, women/men %, PWD, target ring, source split, 14-day trend, ward coverage vs IEBC registered voters, top villages, top registrars, import batches (root: quarantine/restore). **Global filters** (county/constituency/ward/village/date range) apply to every view that supports them and persist per device.
 **Big screen** (`#/tv`): full-screen, no cursor, auto-refresh (3 s demo; production per §10), animated total, target progress, ward race, "just joined" feed, ticker with the join URL and slogan; respects `kill.bigScreen`/lockdown. Later: live primary results.
 
-### 11.5 M2 Aspirants *(Phase 2)*
-`aspirants/{id}`: `type(MCA|MP|…), name, party, positionCode(ward|constituency), wardCode?, constCode, photoUrl, bio, age, gender, education, occupation, contacts(public/private), socials, slogan, agendas[3], status(draft|published|withdrawn), agentUid(1:1), createdBy`. **Required:** name, position, area, photo, at least one agenda to publish. Special admins/root CRUD; candidate agent edits own only. Photo uploaded to Storage (≤300 KB, client-compressed). Public pages are cached JSON. Later: Governor, Senator, Woman Rep, and **opponents** (same schema with `party≠DCP`, `isOpponent:true`).
+### 11.5 M2 Aspirants and manifestos *(built)*
+**Positions:** MCA (ward), MP (constituency), Woman Rep (county, women only), Senator, Governor (county). `aid = HMAC(ID_PEPPER,'asp',memberId)`: one member, one aspirant, no query.
+**Data:** `aspirants/{aid}` (member link, position, area, ballot name, sex, yob, slogan, bio, occupation, education, opt-in public phone, https links, `manifesto[≤20]{id,h,b}`, `photoV`, `status draft|active|inactive`, `editor`, `ver`, consent time); `aspirantPhotos/{aid}` (≤60 KB, re-encoded on the device, type verified by magic bytes). Manifesto item ids are stable and anchor Phase 4 delivery tracking.
+**Rules:** created as `draft` with recorded consent; only root/special activate (needs a photo and ≥1 point) or deactivate; a live profile cannot lose its photo or last point; every write is optimistic-locked on `ver` and audited; changing position/area is root/special only; delete is root only, fresh sign-in, name typed.
+**Reads cost no Firestore:** server-only RTDB snapshots `aspIdx` (active cards), `aspPub` (active profiles), `adm/aspirants` (all cards, root/special); the nightly job rebuilds them. Photos are served by the API, versioned by URL and edge-cached 1 h. Storage rules deny all clients.
+**Routes:** `GET /public/{aspirants, aspirant?id=, aspirant-photo?id=&v=}`; `POST /admin/aspirants/{list,get,create,update,manifesto,photo,status,agents,delete}`; `POST /admin/admins/remove`.
+**Switches:** `kill.aspirants` hides public pages; `kill.aspirantEdit` freezes agent edits (use for the campaign silence period before election day [counsel to confirm the window]); `kill.uploads` stops photo uploads.
+**Later:** opponents (same schema, `party≠DCP`).
 
 ### 11.6 M3 Editor module *(Phase 2)*
 Candidate agent workspace: profile, **manifesto** (structured: themes → promises with id, text, measurable target, timeline), campaign posts/events, FAQ. Drafts → publish (versioned, special admin can unpublish). **Voices:** members send short messages to an aspirant (rate-limited, moderated queue, profanity/abuse filter, cap 280 chars, village-tagged); the agent sees an inbox with filters (ward, village, theme) and can mark *read/answered*; approved voices earn points. Promise ids defined here are the **anchor for Phase 4 delivery tracking**.

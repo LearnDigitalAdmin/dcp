@@ -8,7 +8,7 @@ const FLAG_TTL_MS = 20000;
 const DEFAULTS = {
   v: 1, lockdown: false, readOnly: false,
   kill: { selfRegister: false, adminRegister: false, import: false, signIn: false, referrals: false, points: false,
-    publicStats: false, bigScreen: false, polls: false, voting: false, results: false, resultsPublic: false, uploads: false, export: false },
+    publicStats: false, bigScreen: false, polls: false, voting: false, results: false, resultsPublic: false, uploads: false, export: false, aspirants: false, aspirantEdit: false },
   isNomCampaign: false, nominationDate: '2027-05-08', electionDate: '2027-08-10',
   target: 20000, scope: { level: 'constituency', code: '168' }, liveBoost: false, requirePhoneLast4: false, minRegDate: '2025-05-01'
 };

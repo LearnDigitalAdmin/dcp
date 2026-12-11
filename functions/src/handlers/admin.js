@@ -7,6 +7,8 @@ const { E } = require('../lib/errors');
 const { audit } = require('../lib/audit');
 const { requireRole } = require('../lib/auth');
 const V = require('../shared/validate');
+const aspirants = require('./aspirants');
+const { guard } = require('../lib/flags');
 
 const ROLES_BY = { root: ['special', 'candidate', 'agent'], special: ['candidate', 'agent'] };
 const col = () => admin.firestore().collection('invites');
@@ -14,15 +16,19 @@ const emailKey = e => sha256(String(e).trim().toLowerCase());
 
 async function addAdmin(ctx, body) {
   const { user } = ctx; requireRole(user, ['root', 'special']);
+  guard(ctx.flags, { feature: null, mutating: true, role: user.role });
   const email = String(body.email || '').trim().toLowerCase(), role = body.role;
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw E.badRequest('Valid email required');
   if (!ROLES_BY[user.role].includes(role)) throw E.forbidden(`You cannot add ${role}`);
   const ref = col().doc(emailKey(email));
   if ((await ref.get()).exists) throw E.conflict('This email already has a role (edit or suspend it instead)');
-  const doc = { email, role, scope: body.scope || null, status: 'active', by: user.uid, at: admin.firestore.FieldValue.serverTimestamp() };
-  if (role === 'candidate') doc.aid = String(body.aid || '').slice(0, 40) || null; // 1 agent <-> 1 aspirant (enforced in aspirants module)
+  const aid = role === 'candidate' ? String(body.aid || '') : '';
+  // check before the invite exists, so a bad aspirant id never leaves a half-made agent behind
+  if (aid && !(/^[a-f0-9]{20}$/.test(aid) && (await admin.firestore().collection('aspirants').doc(aid).get()).exists)) throw E.badRequest('Aspirant not found');
+  const doc = { email, name: String(body.name || '').trim().slice(0, 60), role, scope: body.scope || null, status: 'active', aid: null, by: user.uid, at: admin.firestore.FieldValue.serverTimestamp() };
   await ref.create(doc);
-  await audit(ctx, 'admins.add', emailKey(email).slice(0, 12), { role });
+  if (aid) await aspirants.attach(aid, email); // many agents per aspirant, one aspirant per agent
+  await audit(ctx, 'admins.add', emailKey(email).slice(0, 12), { role, aid: aid || null });
   return { ok: true };
 }
 
@@ -33,7 +39,7 @@ async function claim(ctx) {
   const s = await col().doc(emailKey(user.email)).get();
   if (!s.exists || s.data().status !== 'active') return { role: 'member' };
   const d = s.data();
-  const claims = { role: d.role, ...(d.aid ? { aid: d.aid } : {}), ...(d.pa ? { pa: 1 } : {}), ...(d.scope ? { scl: d.scope.level, scc: d.scope.code } : {}) };
+  const claims = { role: d.role, ...(d.pa ? { pa: 1 } : {}), ...(d.scope ? { scl: d.scope.level, scc: d.scope.code } : {}) };
   await admin.auth().setCustomUserClaims(user.uid, claims);
   await s.ref.update({ claimedBy: user.uid, claimedAt: admin.firestore.FieldValue.serverTimestamp() });
   await audit(ctx, 'admins.claim', emailKey(user.email).slice(0, 12), { role: d.role });
@@ -43,13 +49,14 @@ async function claim(ctx) {
 async function listAdmins(ctx) {
   requireRole(ctx.user, ['root', 'special']);
   const snap = await col().orderBy('at', 'desc').limit(200).get();
-  const rows = snap.docs.map(d => { const x = d.data(); return { email: x.email, role: x.role, status: x.status, aid: x.aid || null, claimed: !!x.claimedBy }; })
+  const rows = snap.docs.map(d => { const x = d.data(); return { email: x.email, name: x.name || '', role: x.role, status: x.status, aid: x.aid || null, claimed: !!x.claimedBy }; })
     .filter(r => ctx.user.role === 'root' || ROLES_BY.special.includes(r.role));
   return { rows };
 }
 
 async function setAdminStatus(ctx, body) {
   const { user } = ctx; requireRole(user, ['root', 'special']);
+  guard(ctx.flags, { feature: null, mutating: true, role: user.role });
   const ref = col().doc(emailKey(body.email)), s = await ref.get();
   if (!s.exists) throw E.notFound();
   if (!ROLES_BY[user.role].includes(s.data().role)) throw E.forbidden();
@@ -58,6 +65,20 @@ async function setAdminStatus(ctx, body) {
   const uid = s.data().claimedBy;
   if (uid && status === 'suspended') { await admin.auth().setCustomUserClaims(uid, {}); await admin.auth().revokeRefreshTokens(uid); }
   await audit(ctx, 'admins.status', emailKey(body.email).slice(0, 12), { status });
+  return { ok: true };
+}
+
+/** Root only: remove a role altogether (wrong role or email). Signs the person out and frees their aspirant link. */
+async function removeAdmin(ctx, body) {
+  const { user } = ctx; requireRole(user, ['root']);
+  const ref = col().doc(emailKey(body.email)), s = await ref.get();
+  if (!s.exists) throw E.notFound();
+  const d = s.data();
+  if (d.role === 'root') throw E.forbidden();
+  if (d.aid) await aspirants.detach(d.aid, ref.id);
+  if (d.claimedBy) { await admin.auth().setCustomUserClaims(d.claimedBy, {}); await admin.auth().revokeRefreshTokens(d.claimedBy); }
+  await ref.delete();
+  await audit(ctx, 'admins.remove', emailKey(body.email).slice(0, 12), { role: d.role });
   return { ok: true };
 }
 
@@ -70,4 +91,4 @@ async function addVillage(ctx, body) {
   return { ok: true };
 }
 
-module.exports = { addAdmin, claim, listAdmins, setAdminStatus, addVillage };
+module.exports = { addAdmin, claim, listAdmins, setAdminStatus, removeAdmin, addVillage };

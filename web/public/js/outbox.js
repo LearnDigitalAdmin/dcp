@@ -1,11 +1,13 @@
 /* Offline-first outbox for member registration (admin sheet, Excel import).
  * Records are written to IndexedDB BEFORE any network call, survive refresh/crash, retry with backoff + jitter,
- * are idempotent (client record id `cid` = server dedupe key) and are only removed after the server acknowledges them.
- * After acknowledgement the personal data is wiped from the device; only a masked summary remains for the screen. */
+ * are idempotent (client record id `cid` = server dedupe key). A saved record is removed from the device (and the list)
+ * as soon as the server acknowledges it. Duplicates and rejected records stay until the operator fixes or dismisses them. */
 (function () {
   const D = window.DCP;
   const DBN = 'dcp-outbox', ST = 'items', BATCH = 15;  // smaller batches survive weak links
-  let dbp = null, mem = new Map(), busy = false, timer = null;
+  let dbp = null, mem = new Map(), busy = false, timer = null, saved = 0;
+  const waiters = new Map(); // cid -> resolve, for callers that want the server's verdict on one record
+  const answer = items => items.forEach(i => { const w = waiters.get(i.cid); if (w) { waiters.delete(i.cid); w(i); } });
 
   function open() {
     if (dbp) return dbp;
@@ -40,13 +42,28 @@
       D.bus.emit('outbox'); Outbox.kick(); return rows.length;
     },
     list: all,
+    /** Wait for the server's verdict on one record. Resolves null when offline or after `ms`; the record stays queued. */
+    settle(cid, ms) {
+      if (!D.net.online()) return Promise.resolve(null);
+      return new Promise(res => {
+        const t = setTimeout(() => { waiters.delete(cid); res(null); }, ms);
+        waiters.set(cid, i => { clearTimeout(t); res(i); });
+        Outbox.kick();
+      });
+    },
     async remove(cid) { const db = await open(); if (!db) mem.delete(cid); else await tx('readwrite', s => { s.delete(cid); }); D.bus.emit('outbox'); },
     async counts() {
-      const l = await all(), c = { pending: 0, syncing: 0, synced: 0, duplicate: 0, rejected: 0, total: l.length };
+      const l = await all(), c = { pending: 0, syncing: 0, synced: saved, duplicate: 0, rejected: 0, total: l.length };
       l.forEach(i => { c[i.status] = (c[i.status] || 0) + 1; });
       return c;
     },
-    async clearDone() { const l = await all(); const keep = l.filter(i => ['pending', 'syncing'].includes(i.status)); const db = await open(); if (!db) { mem = new Map(keep.map(i => [i.cid, i])); } else await tx('readwrite', s => { l.filter(i => !keep.includes(i)).forEach(i => s.delete(i.cid)); }); D.bus.emit('outbox'); },
+    /** Drop everything that is not waiting to be sent (duplicates and rejects the operator has dealt with). */
+    async clearDone() {
+      const done = (await all()).filter(i => !['pending', 'syncing'].includes(i.status));
+      const db = await open();
+      if (!db) done.forEach(i => mem.delete(i.cid)); else await tx('readwrite', s => { done.forEach(i => s.delete(i.cid)); });
+      D.bus.emit('outbox');
+    },
     async retryFailed() { const l = (await all()).filter(i => i.status === 'rejected' && i.err === 'net'); l.forEach(i => { i.status = 'pending'; i.nextAt = 0; }); await put(l); Outbox.kick(); },
     async wake() { const l = (await all()).filter(i => i.status === 'pending' && i.nextAt > 0 && i.err !== 'paused'); if (l.length) { l.forEach(i => { i.nextAt = 0; }); await put(l); } Outbox.kick(); },
     kick() { clearTimeout(timer); timer = setTimeout(Outbox.sync, 30); },
@@ -66,7 +83,7 @@
             catch (e) {
               const auth = e && (e.status === 401 || e.code === 'UNAUTHENTICATED'), off = e && ['FEATURE_OFF', 'LOCKDOWN', 'READ_ONLY'].includes(e.code);
               group.forEach(i => { i.status = 'pending'; i.attempts++; i.err = auth ? 'auth' : off ? 'paused' : 'net'; i.nextAt = Date.now() + (auth || off ? 30000 : Math.min(300000, 2000 * Math.pow(2, Math.min(i.attempts, 7))) + Math.random() * 1500); });
-              await put(group); D.bus.emit('outbox'); busy = false; Outbox.schedule(); return;
+              await put(group); D.bus.emit('outbox'); answer(group); busy = false; Outbox.schedule(); return;
             }
             const m = new Map(res.results.map(r => [r.cid, r]));
             group.forEach(i => {
@@ -74,9 +91,13 @@
               if (!r) { i.status = 'pending'; i.attempts++; i.nextAt = Date.now() + 5000; return; }
               i.status = r.status === 'ok' ? 'synced' : r.status === 'duplicate' ? 'duplicate' : 'rejected';
               i.result = r; i.err = null;
-              if (i.status !== 'rejected') i.payload = { surname: '', otherNames: '', idNo: '' }; // wipe personal data once acknowledged
             });
-            await put(group); D.bus.emit('outbox');
+            const done = group.filter(i => i.status === 'synced'), keep = group.filter(i => i.status !== 'synced');
+            saved += done.length;
+            await put(keep);
+            const db = await open();
+            if (!db) done.forEach(i => mem.delete(i.cid)); else await tx('readwrite', s => { done.forEach(i => s.delete(i.cid)); });
+            D.bus.emit('outbox'); answer(group);
           }
         }
       } finally { busy = false; Outbox.schedule(); }
@@ -87,5 +108,7 @@
   window.addEventListener('offline', () => D.bus.emit('net'));
   document.addEventListener('visibilitychange', () => { if (!document.hidden) Outbox.wake(); });
   D.outbox = Outbox;
+  // entries acknowledged by an earlier app version are still stored: remove them
+  all().then(async l => { const old = l.filter(i => i.status === 'synced'); for (const i of old) await Outbox.remove(i.cid); }).catch(() => { });
   Outbox.schedule();
 })();

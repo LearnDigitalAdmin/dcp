@@ -10,4 +10,4 @@ routes = [
 [vars]
 # Cloud Run URL of the `api` function. Derived from your other function URLs (…-kkub2ds4ra-bq.a.run.app);
 # confirm with: gcloud run services list --region africa-south1 --project dcpyouthke
-API_ORIGIN = "https://api-kkub2ds4ra-bq.a.run.app"
+API_ORIGIN = "https://api-kkub2ds4ra-uc.a.run.app"

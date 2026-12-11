@@ -40,9 +40,9 @@
 
   /* capabilities by role (UI gating only: the server enforces the same matrix) */
   const CAPS = {
-    root: ['dash', 'register', 'import', 'members', 'export', 'flags', 'admins', 'logs', 'brand', 'scope', 'sim', 'quarantine', 'village'],
-    special: ['dash', 'register', 'import', 'members', 'admins', 'village'],
-    candidate: ['dash'], agent: ['dash'], member: [], visitor: []
+    root: ['dash', 'register', 'import', 'members', 'export', 'flags', 'admins', 'logs', 'brand', 'scope', 'sim', 'quarantine', 'village', 'aspirants'],
+    special: ['dash', 'register', 'import', 'members', 'admins', 'village', 'aspirants'],
+    candidate: ['dash', 'aspirants'], agent: ['dash'], member: [], visitor: []
   };
   D.role = () => (D.state.session ? D.state.session.role : 'visitor');
   D.can = c => (CAPS[D.role()] || []).includes(c);

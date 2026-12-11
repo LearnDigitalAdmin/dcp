@@ -86,3 +86,22 @@ test('kill switches', () => {
   assert.throws(() => flags.guard(flags.merge({ readOnly: true }), { mutating: true, role: 'special' }), /read-only/);
   assert.throws(() => flags.guard(flags.merge({ lockdown: true }), { role: 'special' }), /lockdown/);
 });
+test('date of birth: ddmmyyyy, year only, matching', () => {
+  assert.equal(V.parseDate('14051990', T), '1990-05-14');
+  assert.equal(V.parseDate(5051990, T), '1990-05-05');       // spreadsheet dropped the leading zero
+  assert.equal(V.parseDate('31021990', T), null);
+  assert.equal(V.parseDob('1990', T), '1990');
+  assert.equal(V.parseDob(1990, T), '1990');
+  assert.equal(V.parseDob('2031', T), null);
+  assert.equal(V.parseDate('1990', T), null);                // a registration date still needs the full date
+  assert.equal(V.ageOn('1990', T), 36);
+  const r = V.validateMember({ ...good, dob: '1990' }, { geo, today: T });
+  assert.ok(r.ok); assert.equal(r.value.dob, '1990'); assert.ok(r.warnings.some(w => w.c === 'dob_year_only'));
+  assert.equal(V.validateMember({ ...good, dob: '2012' }, { geo, today: T }).errors[0].c, 'under_18');
+  assert.ok(V.dobMatches('1990', '1990-05-14') && V.dobMatches('1990', '1990'));
+  assert.ok(!V.dobMatches('1990-05-14', '1990') && !V.dobMatches('1990', '1991-01-01'));
+});
+test('every validation error code has a recommended action', () => {
+  const r = V.validateMember({ idNo: '1', surname: '', otherNames: '', dob: 'x', sex: '', phone: '1', ward: 'zzz', regDate: '2031-01-01' }, { geo, today: T });
+  r.errors.forEach(e => assert.ok(V.advise([e]), e.c));
+});
