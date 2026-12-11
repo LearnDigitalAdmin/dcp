@@ -2,7 +2,8 @@
 /* Aspirants and their manifestos.
  * Firestore (system of record): aspirants/{aid}, aspirantPhotos/{aid}. aid = HMAC(member id), so one member = one aspirant
  * without a query. RTDB (server-only snapshots): aspIdx = active cards, aspPub = active full profiles, adm/aspirants =
- * every card for admins. Public pages and admin lists therefore cost ZERO Firestore reads.
+ * every card for admins, aspWall = latest updates/events for the home page. Public pages and admin lists therefore cost
+ * ZERO Firestore reads. Updates and events live in aspirantPosts/{aid} (see handlers/voices.js).
  * Agents: invites/{sha256(email)}.aid. Many agents per aspirant, one aspirant per agent, ONE editor (aspirants.editor).
  * Assignment is read from the invite on every call, never from token claims, so changes take effect at once. */
 const admin = require('firebase-admin');
@@ -24,6 +25,7 @@ const db = () => admin.firestore();
 const rt = () => admin.database();
 const col = () => db().collection('aspirants');
 const photos = () => db().collection('aspirantPhotos');
+const posts = () => db().collection('aspirantPosts');
 const invites = () => db().collection('invites');
 const keyOf = email => sha256(String(email || '').trim().toLowerCase());
 const newId = () => crypto.randomBytes(8).toString('hex');
@@ -52,7 +54,7 @@ async function open(ctx, aidIn, action) {
   const aid = checkAid(aidIn), actor = await actorOf(ctx.user);
   const a = await load(aid);
   actor.isEditor = actor.role === 'candidate' && a.editor === actor.key;
-  if (!A.can(actor, action, aid)) throw E.forbidden(action === 'edit' && actor.aid === aid ? 'Only the editing agent can change this profile' : undefined);
+  if (!A.can(actor, action, aid)) throw E.forbidden((action === 'edit' || action === 'post') && actor.aid === aid ? 'Only the editing agent can do this' : undefined);
   return { aid, actor, a };
 }
 function writeGuard(ctx) {
@@ -74,17 +76,20 @@ async function mutate(aid, ver, uid, patch) {
 /** Rebuild the RTDB snapshots from the record as it is now (also handles deletion). */
 async function publish(aid) {
   const s = await col().doc(aid).get(), a = s.exists ? s.data() : null, active = !!a && a.status === 'active';
+  const ps = active ? await posts().doc(aid).get() : null, items = ps && ps.exists ? ps.data().items : [];
+  const wall = A.wallItems(items, A.today());
   await rt().ref().update({
+    [`aspWall/${aid}`]: wall.length ? { name: a.ballotName, position: a.position, areaCode: a.areaCode, items: wall } : null,
     [`adm/aspirants/${aid}`]: a ? { ...A.card(aid, a), status: a.status, ver: a.ver, hasEditor: !!a.editor } : null,
     [`aspIdx/${aid}`]: active ? A.card(aid, a) : null,
-    [`aspPub/${aid}`]: active ? A.publicProfile(aid, a, new Date().getFullYear()) : null
+    [`aspPub/${aid}`]: active ? { ...A.publicProfile(aid, a, new Date().getFullYear()), posts: items } : null
   });
-  idxAt = 0; pubCache.delete(aid);
+  idxAt = 0; wallAt = 0; pubCache.delete(aid);
   return a;
 }
 
 /* ---------- public ---------- */
-let idxCache = [], idxAt = 0;
+let idxCache = [], idxAt = 0, wallCache = {}, wallAt = 0;
 const pubCache = new Map(), photoCache = new Map();
 const publicOff = ctx => { if (ctx.flags.kill.aspirants || ctx.flags.lockdown) throw E.off('Aspirant pages'); };
 async function index() {
@@ -94,13 +99,25 @@ async function index() {
 async function publicList(ctx) { publicOff(ctx); return { rows: await index() }; }
 async function publicOne(ctx) {
   publicOff(ctx);
-  const aid = checkAid(ctx.query.id), hit = pubCache.get(aid);
-  if (hit && Date.now() - hit.t < 30000) return hit.v;
-  const p = (await rt().ref(`aspPub/${aid}`).once('value')).val();
-  if (!p) throw E.notFound('Profile not available');
-  if (pubCache.size > 200) pubCache.clear();
-  const v = { aspirant: p }; pubCache.set(aid, { t: Date.now(), v });
-  return v;
+  const aid = checkAid(ctx.query.id);
+  let hit = pubCache.get(aid);
+  if (!hit || Date.now() - hit.t >= 30000) {
+    const [p, going] = await Promise.all([`aspPub/${aid}`, `rsvpN/${aid}`].map(async x => (await rt().ref(x).once('value')).val()));
+    if (!p) throw E.notFound('Profile not available');
+    if (pubCache.size > 200) pubCache.clear();
+    hit = { t: Date.now(), p, going: going || {} }; pubCache.set(aid, hit);
+  }
+  const off = ctx.flags.kill.updates; // applied after the cache, so the switch acts at once
+  return { aspirant: { ...hit.p, posts: off ? [] : A.visiblePosts(hit.p.posts, A.today()), going: off ? {} : hit.going } };
+}
+/** Home page feed: upcoming events and the latest updates across all public aspirants. */
+async function publicUpdates(ctx) {
+  publicOff(ctx);
+  if (ctx.flags.kill.updates) throw E.off('Campaign updates');
+  if (Date.now() - wallAt > 60000) { wallCache = (await rt().ref('aspWall').once('value')).val() || {}; wallAt = Date.now(); }
+  const all = [];
+  for (const [aid, w] of Object.entries(wallCache)) for (const it of w.items || []) all.push({ ...it, aid, name: w.name, position: w.position, areaCode: w.areaCode });
+  return { rows: A.visiblePosts(all, A.today()).slice(0, 200) };
 }
 async function publicPhoto(ctx) {
   publicOff(ctx);
@@ -140,7 +157,7 @@ async function get(ctx, body) {
       photo: ph && ph.exists ? `data:${ph.data().type};base64,${ph.data().data}` : ''
     },
     agents: await agentsOf(aid, a.editor),
-    perms: { edit: A.can(actor, 'edit', aid), status: A.can(actor, 'status', aid), agents: A.can(actor, 'agents', aid), remove: A.can(actor, 'delete', aid) }
+    perms: { post: A.can(actor, 'post', aid), edit: A.can(actor, 'edit', aid), status: A.can(actor, 'status', aid), agents: A.can(actor, 'agents', aid), remove: A.can(actor, 'delete', aid) }
   };
 }
 
@@ -317,8 +334,14 @@ async function remove(ctx, body) {
   if (String(body.confirm || '').trim().toLowerCase() !== a.ballotName.toLowerCase()) throw E.badRequest('Type the aspirant\'s name exactly to confirm');
   const attached = await invites().where('aid', '==', aid).get(), batch = db().batch();
   attached.docs.forEach(d => batch.update(d.ref, { aid: null }));
-  batch.delete(photos().doc(aid)); batch.delete(col().doc(aid));
+  batch.delete(photos().doc(aid)); batch.delete(posts().doc(aid)); batch.delete(col().doc(aid));
   await batch.commit();
+  for (let n = 400; n === 400;) { // member messages to this aspirant go too
+    const q = await db().collection('voices').where('aid', '==', aid).limit(400).get(), b = db().batch();
+    n = q.docs.length;
+    if (n) { q.docs.forEach(d => b.delete(d.ref)); await b.commit(); }
+  }
+  await rt().ref().update({ [`rsvp/${aid}`]: null, [`rsvpN/${aid}`]: null, [`vox/${aid}`]: null });
   await publish(aid);
   await audit(ctx, 'aspirants.delete', aid, { name: a.ballotName, position: a.position });
   return { ok: true };
@@ -331,4 +354,4 @@ async function resync() {
   for (const id of ids) await publish(id);
 }
 
-module.exports = { publicList, publicOne, publicPhoto, list, get, create: createAspirant, update, manifesto, photo, status, agents, remove, attach, detach, resync, parsePhoto };
+module.exports = { open, writeGuard, publish, checkAid, publicOff, publicUpdates, publicList, publicOne, publicPhoto, list, get, create: createAspirant, update, manifesto, photo, status, agents, remove, attach, detach, resync, parsePhoto };

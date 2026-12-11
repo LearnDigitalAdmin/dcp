@@ -1,9 +1,9 @@
 /* Offline-first shell. Static files: serve from cache instantly, refresh in the background (works on dead or very slow links).
  * Firebase SDK (versioned, immutable) is cached too so a cold start offline still boots. /api/ is never touched. */
-const V = 'dcp-shell-v3', SDK = 'https://www.gstatic.com/firebasejs/11.0.2/';
+const V = 'dcp-shell-v4', SDK = 'https://www.gstatic.com/firebasejs/11.0.2/';
 const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'css/app.css', 'assets/brand/dcp-logo.png',
   'js/shared/validate.js', 'js/shared/geo.js', 'js/shared/geo-nakuru.js', 'js/shared/points.js', 'js/shared/aspirant.js', 'js/config.js', 'js/core.js', 'js/outbox.js', 'js/xlsx-lite.js',
-  'js/adapters/local.js', 'js/adapters/firebase.js', 'js/ui-shell.js', 'js/pwa.js', 'js/ui-public.js', 'js/ui-admin.js', 'js/ui-tools.js', 'js/ui-aspirants.js', 'js/app.js'];
+  'js/adapters/local.js', 'js/adapters/firebase.js', 'js/ui-shell.js', 'js/pwa.js', 'js/ui-public.js', 'js/ui-admin.js', 'js/ui-tools.js', 'js/ui-aspirants.js', 'js/ui-voices.js', 'js/app.js'];
 const SDK_ENTRIES = ['firebase-app.js', 'firebase-auth.js', 'firebase-database.js'].map(f => SDK + f);
 
 async function crawl(c, url, seen, depth) {      // cache an SDK module and the modules it imports (best effort)
@@ -15,7 +15,7 @@ async function crawl(c, url, seen, depth) {      // cache an SDK module and the 
   } catch (e) { /* ignore: runtime caching will fill the gap */ }
 }
 self.addEventListener('install', e => { self.skipWaiting(); e.waitUntil(caches.open(V).then(async c => {
-  await Promise.all(SHELL.map(u => c.add(u).catch(() => { })));
+  await Promise.all(SHELL.map(u => c.add(new Request(u, { cache: 'reload' })).catch(() => { }))); // skip the HTTP cache: never mix old and new files
   const seen = new Set(); await Promise.all(SDK_ENTRIES.map(u => crawl(c, u, seen, 0)));
 })); });
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x !== V).map(x => caches.delete(x)))).then(() => self.clients.claim())));

@@ -22,6 +22,11 @@
     { "collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "sex", "order": "ASCENDING" }, { "fieldPath": "yob", "order": "DESCENDING" }] },
     { "collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "pwd", "order": "ASCENDING" }, { "fieldPath": "yob", "order": "DESCENDING" }] },
     { "collectionGroup": "members", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "source", "order": "ASCENDING" }, { "fieldPath": "yob", "order": "DESCENDING" }] },
+    { "collectionGroup": "voices", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "aid", "order": "ASCENDING" }, { "fieldPath": "t", "order": "DESCENDING" }] },
+    { "collectionGroup": "voices", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "aid", "order": "ASCENDING" }, { "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "t", "order": "DESCENDING" }] },
+    { "collectionGroup": "voices", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "aid", "order": "ASCENDING" }, { "fieldPath": "wardCode", "order": "ASCENDING" }, { "fieldPath": "t", "order": "DESCENDING" }] },
+    { "collectionGroup": "voices", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "aid", "order": "ASCENDING" }, { "fieldPath": "wardCode", "order": "ASCENDING" }, { "fieldPath": "status", "order": "ASCENDING" }, { "fieldPath": "t", "order": "DESCENDING" }] },
+    { "collectionGroup": "voices", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "uid", "order": "ASCENDING" }, { "fieldPath": "t", "order": "DESCENDING" }] },
     { "collectionGroup": "audit", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "action", "order": "ASCENDING" }, { "fieldPath": "t", "order": "DESCENDING" }] },
     { "collectionGroup": "errorLogs", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "ref", "order": "ASCENDING" }, { "fieldPath": "t", "order": "DESCENDING" }] },
     { "collectionGroup": "errorLogs", "queryScope": "COLLECTION", "fields": [{ "fieldPath": "uid", "order": "ASCENDING" }, { "fieldPath": "t", "order": "DESCENDING" }] }
@@ -37,6 +42,9 @@
     { "collectionGroup": "aspirants", "fieldPath": "manifesto", "indexes": [] },
     { "collectionGroup": "aspirants", "fieldPath": "links", "indexes": [] },
     { "collectionGroup": "aspirantPhotos", "fieldPath": "data", "indexes": [] },
+    { "collectionGroup": "aspirantPosts", "fieldPath": "items", "indexes": [] },
+    { "collectionGroup": "voices", "fieldPath": "text", "indexes": [] },
+    { "collectionGroup": "voices", "fieldPath": "reply", "indexes": [] },
     { "collectionGroup": "audit", "fieldPath": "meta", "indexes": [] },
     { "collectionGroup": "errorLogs", "fieldPath": "stack", "indexes": [] },
     { "collectionGroup": "errorLogs", "fieldPath": "expireAt", "ttl": true, "indexes": [{ "order": "ASCENDING", "queryScope": "COLLECTION" }] }

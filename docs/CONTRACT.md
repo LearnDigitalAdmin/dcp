@@ -15,7 +15,7 @@ Version 0.2 · 11 Dec 2026 · Pilot: Naivasha Constituency (Nakuru County) · Ba
 | Phase | Content | Status in this repo |
 |---|---|---|
 | **1: Membership engine** (now) | Landing, Google sign-up, ID+DOB reconciliation, self-registration, admin register sheet (paper-form clone), Excel/CSV import, KPI dashboard, big-screen live view, offline outbox, roles, flags/kill switches, gamification (points, ranks, leaderboard, invite links), audit + error logs | Built. Demo runs standalone; backend written, **not yet run against emulators** |
-| **2: Candidates & voices** | Aspirants and manifestos, then voices, opinion polls (hide-until-vote) | Patch 1 built: aspirants, agents, manifestos, public mini profiles (§11.5). Voices and polls specified; routes reserved (501) |
+| **2: Candidates & voices** | Aspirants and manifestos, then voices, opinion polls (hide-until-vote) | Built: aspirants, agents, manifestos, public mini profiles (§11.5); voices and updates (§11.6). Polls specified; routes reserved (501) |
 | **3: Primaries & general-election results** | Party agents key results per polling station, live roll-ups, disputes, big-screen results; IEBC register & opponents | Specified (§11) |
 | **4: Delivery tracking** | Manifesto promises → projects → evidence → citizen feedback | Outline (§11.13) |
 
@@ -38,6 +38,11 @@ No admin can sign up. Every non-member role exists only as an **invite** created
 | Create an aspirant | ✔ | ✔ | ✔ only if not yet attached | – | – | – |
 | Edit profile, photo, manifesto | ✔ | ✔ | editing agent only; other attached agents view | – | – | – |
 | Activate / deactivate; attach agents; choose editor | ✔ | ✔ | – | – | – | – |
+| Publish and remove campaign updates and events | ✔ | ✔ | editing agent only | – | – | – |
+| Read an aspirant's voices inbox | ✔ | ✔ | own aspirant's agents | – | – | – |
+| Reply to, mark or remove a voice | ✔ | ✔ | editing agent only | – | – | – |
+| Send a voice, RSVP to an event | – | – | – | – | ✔ joined members only | – |
+| Read updates and events | ✔ | ✔ | ✔ | ✔ | ✔ | ✔ |
 | **Delete an aspirant permanently** | ✔ (step-up) | – | – | – | – | – |
 | Remove a team member's role | ✔ | – | – | – | – | – |
 | Create opinion polls (Phase 2) | ✔ | ✔ | – | – | – | – |
@@ -287,8 +292,18 @@ KPIs: total, today (vs yesterday), 7 days, Google-linked %, youth (18–35) %, w
 **Switches:** `kill.aspirants` hides public pages; `kill.aspirantEdit` freezes agent edits (use for the campaign silence period before election day [counsel to confirm the window]); `kill.uploads` stops photo uploads.
 **Later:** opponents (same schema, `party≠DCP`).
 
-### 11.6 M3 Editor module *(Phase 2)*
-Candidate agent workspace: profile, **manifesto** (structured: themes → promises with id, text, measurable target, timeline), campaign posts/events, FAQ. Drafts → publish (versioned, special admin can unpublish). **Voices:** members send short messages to an aspirant (rate-limited, moderated queue, profanity/abuse filter, cap 280 chars, village-tagged); the agent sees an inbox with filters (ward, village, theme) and can mark *read/answered*; approved voices earn points. Promise ids defined here are the **anchor for Phase 4 delivery tracking**.
+### 11.6 M3 Voices & updates *(built)*
+**Updates and events.** `aspirantPosts/{aid}.items[≤30]{id,kind update|event,title≤100,body≤800,date,time,venue,at}`. Published by the editing agent, root or special (20/day, root unlimited); publish and remove only. A full list drops its oldest non-upcoming entry. Past events disappear from public pages by themselves (Kenya time). Public only while the aspirant is active: shipped inside the `aspPub` snapshot, and `aspWall` holds at most 3 short entries per aspirant for the home page, so public reads cost no Firestore.
+**RSVP.** Joined members, once per event (`rsvp/{aid}/{post}/{uid}`, count in `rsvpN`); earns `event_rsvp` points.
+**Voices.** `voices/{id}{aid,to,uid,name(masked),wardCode,village,topic,text 10–280,status new|read|answered|removed,reply≤500,t}`.
+- Sender must be a signed-in member (never staff) with a completed registration, an **active** member record, and registered in the aspirant's area. 3 per day; no links.
+- Private. The campaign sees masked name, ward and village, never uid, phone or ID. Never written to the audit log.
+- Inbox: 30 per page, filter by ward and "new", topic tally (`vox/{aid}`). All attached agents read; the editor, root and special reply, mark read or remove (soft).
+- First reply gives the member a badge (`users/{uid}/vr`) and `opinion_approved` points.
+- Deleting an aspirant deletes its posts, RSVPs and voices.
+**Routes:** `GET /public/updates`; `POST /voices/{send,mine}`, `/events/rsvp`; `POST /admin/aspirants/{posts,post-add,post-remove}`, `/admin/voices/{list,act}`.
+**Switches (root only):** `kill.voices` stops new messages (inbox and replies stay); `kill.updates` hides updates/events and stops publishing and RSVP (removal still works); `kill.aspirantEdit` (campaign silence) also freezes agent publishing, removal and replies; `kill.aspirants` hides all of it from the public.
+**Not built:** editor FAQ, drafts, themed/measurable promises (Phase 4 anchors on the existing manifesto item ids).
 
 ### 11.7 M4 Opinion polls *(Phase 2)*
 - Poll = question, type (aspirant race for a position/area, or issue), **required candidate list** (cannot publish without ≥2 candidates for aspirant polls), open/close dates, scope (ward/constituency), disclosure block.
@@ -319,7 +334,7 @@ Invite-only; root adds special admins; special adds candidate/party agents; clai
 
 ### 11.10 M7 Flags, dates, kill switches *(Phase 1, built)*
 Root-only. Flags in RTDB `ops/flags` (public subset mirrored to `public/flags`, cached ≤20 s per function instance):
-`lockdown, readOnly, kill{selfRegister, adminRegister, import, signIn, referrals, points, publicStats, bigScreen, polls, voting, results, resultsPublic, uploads, export}, isNomCampaign, nominationDate, electionDate, target, scope{level,code}, liveBoost, requirePhoneLast4, minRegDate`.
+`lockdown, readOnly, kill{selfRegister, adminRegister, import, signIn, referrals, points, publicStats, bigScreen, polls, voting, results, resultsPublic, uploads, export, aspirants, aspirantEdit, voices, updates}, isNomCampaign, nominationDate, electionDate, target, scope{level,code}, liveBoost, requirePhoneLast4, minRegDate`.
 **Non-destructive by construction:** a switch only refuses new operations (HTTP 503 `FEATURE_OFF`) and hides UI; data is untouched. Root always passes the guard so root can repair. **Data operations** (all soft): quarantine/restore a batch, soft-delete a member, move a member's ward, merge duplicate records, bulk reassign registrar. *Hard erase* exists only as an explicit root script for legal deletion requests.
 
 ### 11.11 M8 Gamification & sharing *(Phase 1, built; see §12)*
@@ -344,7 +359,7 @@ Promise (from M6 manifesto) → project (budget, owner, dates, location) → sta
 | Invite milestones | 5→100, 10→250, 25→700, 50→1,500, 100→4,000 | once each |
 | Your link opened (share click) | 1 | 20/day |
 | Took part in a poll | 10 | 3/day, same points whatever you choose |
-| Voice published | 5 | 3/day |
+| Voice answered by the campaign | 5 | 3/day |
 | RSVP / attended event | 10 / 40 | 3 / 2 per day |
 | Volunteer | 25 | once |
 | Registrar: verified member registered | 10 | held 24 h; feeds the **Registrars** board |

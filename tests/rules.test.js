@@ -30,7 +30,7 @@ test('RTDB: ops flags root-only read; adm root/special read; counters/caps serve
   for (const p of ['pend/u1', 'cap/u1', 'rl/u1', 'refs/x']) { await assertFails(member().database().ref(p).get()); await assertFails(root().database().ref(p).set(1)); }
 });
 test('RTDB: aspirant snapshots are server-only; the admin index is root/special read', async () => {
-  for (const p of ['aspIdx', 'aspPub']) { await assertFails(env.unauthenticatedContext().database().ref(p).get()); await assertFails(root().database().ref(p + '/x').set(1)); }
+  for (const p of ['aspIdx', 'aspPub', 'aspWall', 'rsvp', 'rsvpN', 'vox']) { await assertFails(env.unauthenticatedContext().database().ref(p).get()); await assertFails(root().database().ref(p + '/x').set(1)); }
   await assertSucceeds(special().database().ref('adm/aspirants').get()); await assertFails(member().database().ref('adm/aspirants').get());
 });
 test('Storage: nobody uploads without the matching aspirant claim', async () => {

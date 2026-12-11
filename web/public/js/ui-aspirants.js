@@ -41,12 +41,13 @@
     const links = Object.entries(p.links || {}).filter(([, u]) => A.safeUrl(u)).map(([k, u]) => `<a class="btn xs" target="_blank" rel="noopener noreferrer nofollow" href="${esc(u)}">${esc(k)}</a>`).join('');
     return `<div class="card glow mt c">${avatar(p.name, src, 'big')}<h2 style="margin:10px 0 2px">${esc(p.name)}</h2><div class="mut">${esc(where(p))}</div>${p.slogan ? `<p class="lead" style="margin:10px auto">“${esc(p.slogan)}”</p>` : ''}<div class="mut sm">${facts.map(esc).join(' · ')}</div>
       <div class="row mt" style="justify-content:center">${p.publicPhone ? `<a class="btn xs" href="tel:${esc(p.publicPhone)}">📞 ${esc(p.publicPhone)}</a>` : ''}${links}<a class="btn xs pri" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(p.name + ' for ' + where(p) + ': ' + link)}">Share on WhatsApp</a></div></div>
+      ${D.postsHTML(p)}
       ${p.bio ? `<div class="card mt"><h3>About</h3><p class="pre">${esc(p.bio)}</p></div>` : ''}
       <h2>Manifesto</h2>${(p.manifesto || []).map((m, i) => `<div class="card mt step"><b class="num">${i + 1}</b><div class="grow"><b>${esc(m.h)}</b><p class="mut pre">${esc(m.b)}</p></div></div>`).join('') || '<div class="card mut">Coming soon.</div>'}`;
   };
   D.view('/aspirants/view', {
     render() { return '<div style="max-width:720px;margin:0 auto"><a class="btn xs mt" href="#/aspirants">← All aspirants</a><div id="ap"><div class="card c mut mt">Loading…</div></div></div>'; },
-    mount(main, q) { D.backend.aspirant(q.id || '').then(p => { const v = $('#ap', main); if (v) v.innerHTML = profileHTML(p, D.backend.photoUrl(p)); }).catch(e => { const v = $('#ap', main); if (v) v.innerHTML = `<div class="note r mt">${esc(e.message || 'Could not load')}</div>`; }); }
+    mount(main, q) { D.backend.aspirant(q.id || '').then(p => { const v = $('#ap', main); if (v) { v.innerHTML = profileHTML(p, D.backend.photoUrl(p)); D.voiceMount($('#vox', v), p); } }).catch(e => { const v = $('#ap', main); if (v) v.innerHTML = `<div class="note r mt">${esc(e.message || 'Could not load')}</div>`; }); }
   });
 
   /* ---------------- Workspace: list ---------------- */
@@ -107,6 +108,7 @@
     return `${E.perms.edit ? '' : '<div class="note mb">View only. Only the editing agent or HQ can change this profile.</div>'}
       <div class="card"><div class="row between"><div><b>${esc(a.name)}</b><div class="mut sm">${esc(where(a))} · member: ${esc(a.memberName)}</div></div><div class="row" id="e_status">${statusHTML()}</div></div>
         <div class="row mt"><span id="e_av">${avatar(a.name, a.photo, 'big')}</span>${E.perms.edit ? '<input type="file" id="e_file" accept="image/*" hidden data-change="aspPhoto"><button class="btn" data-act="aspPick">Upload photo</button><button class="btn xs red" data-act="aspNoPhoto">Remove photo</button>' : ''}</div></div>
+      <div class="row mt"><a class="btn" href="#/admin/aspirants/posts?id=${esc(a.aid)}">📣 Updates & events</a><a class="btn" href="#/admin/aspirants/voices?id=${esc(a.aid)}">💬 Voices inbox</a></div>
       <h2>Mini profile</h2><div class="card"><fieldset style="border:0" ${dis()}>${D.role() === 'candidate' ? '' : `<div class="g2"><div><label class="f">Position</label><select id="e_pos" data-change="ePos">${posOpts(a.position)}</select></div><div><label class="f">Area</label><select id="e_area">${areaOpts(a.position, a.areaCode)}</select></div></div>`}${profileFields(a)}</fieldset>${E.perms.edit ? '<button class="btn pri mt" data-act="aspSave">Save profile</button>' : ''}</div>
       <h2>Manifesto <span class="mut sm">(header and body, up to ${L.items})</span></h2><div id="m_list">${itemsHTML()}</div>
       ${E.perms.edit ? `<div class="row mt"><button class="btn" id="m_add" data-act="mAdd" ${E.items.length >= L.items ? 'disabled' : ''}>＋ Add point</button><button class="btn pri" data-act="mSave">Save manifesto</button></div>` : ''}

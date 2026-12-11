@@ -10,13 +10,13 @@ Open `demo/dcp-skiza-demo.html` in Chrome/Edge. Everything is simulated on the d
 
 ## Run for real
 1. `npm i -g firebase-tools`; copy `.firebaserc.example` → `.firebaserc`; create the projects (see CONTRACT §14).
-2. `cd functions && npm i && npm test` (unit and route tests; 25 should pass).
+2. `cd functions && npm i && npm test` (unit and route tests; 32 should pass).
 3. `npm i` at the root, then `npm run serve` (emulators) and `npm run test:rules`.
 4. Fill `web/public/js/config.js` (`firebase`, `googleClientId`, `turnstileSiteKey`), set secrets (`DATA_KEYS`, `ID_PEPPER`, `TURNSTILE_SECRET`, `EDGE_KEY`), configure Cloudflare (`cloudflare/README.md`).
 5. `node scripts/bootstrap-root.js you@gmail.com`, then `firebase deploy`.
 
 ## Verification status (honest)
-Run and passing: unit and route tests (25, against an in-memory Firebase stand-in), syntax checks, JSON validity, browser click-through of the demo.
+Run and passing: unit and route tests (32, against an in-memory Firebase stand-in), syntax checks, JSON validity, browser click-through of the demo.
 **Not yet run:** Cloud Functions and security rules against emulators, the live Firebase adapter against a real project, load and device tests. See CONTRACT §15 and §17.
 
 ## Replace before launch

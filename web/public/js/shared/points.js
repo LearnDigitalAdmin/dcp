@@ -15,7 +15,7 @@
     referral_bonus:   { pts: 0, label: 'Invite milestone', cap: {} },
     share_click:      { pts: 1, label: 'Your link was opened', cap: { day: 20 } },
     poll_vote:        { pts: 10, label: 'Took part in a poll', cap: { day: 3 } },
-    opinion_approved: { pts: 5, label: 'Your village voice was published', cap: { day: 3 } },
+    opinion_approved: { pts: 5, label: 'A campaign answered your voice', cap: { day: 3 } },
     event_rsvp:       { pts: 10, label: 'RSVP to an event', cap: { day: 3 } },
     event_attend:     { pts: 40, label: 'Attended an event', cap: { day: 2 } },
     volunteer:        { pts: 25, label: 'Volunteered', cap: { life: 1 } },

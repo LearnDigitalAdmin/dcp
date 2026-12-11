@@ -59,7 +59,7 @@
   D.act('tplCsv', () => D.download('dcp-members-template.csv', D.csv([FIELDS.map(f => f[1]), ['30000123', 'KAMAU', 'JANE WANJIRU', '14/05/1990', 'F', D.todayISO(), 'Hells Gate', '', '', '0712345678', 'N']])));
 
   /* ---------------- Root console ---------------- */
-  const KILL = [['selfRegister', 'Self sign-up'], ['adminRegister', 'Admin registration'], ['import', 'Excel import'], ['signIn', 'Member sign-in'], ['referrals', 'Referral points'], ['points', 'All points'], ['publicStats', 'Public live numbers'], ['bigScreen', 'Big screen'], ['export', 'Data export'], ['uploads', 'Uploads'], ['aspirants', 'Public aspirant pages'], ['aspirantEdit', 'Aspirant agent editing (campaign silence)']];
+  const KILL = [['selfRegister', 'Self sign-up'], ['adminRegister', 'Admin registration'], ['import', 'Excel import'], ['signIn', 'Member sign-in'], ['referrals', 'Referral points'], ['points', 'All points'], ['publicStats', 'Public live numbers'], ['bigScreen', 'Big screen'], ['export', 'Data export'], ['uploads', 'Uploads'], ['aspirants', 'Public aspirant pages'], ['aspirantEdit', 'Agent editing, posting and replying (campaign silence)'], ['voices', 'New member messages (voices)'], ['updates', 'Campaign updates, events and RSVP']];
   const SOON = ['polls', 'voting', 'results', 'resultsPublic'];
   const sw = (a, on, extra) => `<span class="sw ${on ? 'on' : ''}"><input type="checkbox" ${on ? '' : ''} ${a} ${extra || ''}><i></i></span>`;
   function rootHTML() {
@@ -118,8 +118,8 @@
   D.view('/admin/next', {
     render() {
       const g = D.needAdmin(); if (g) return g;
-      const m = [['Voices & updates', 'Members send short messages to an aspirant; agents publish campaign updates and events.'], ['Opinion polls', 'Candidates required. Results hidden until you vote. Opens and closes with isNomCampaign. Auto-blackout around election days.'], ['Party primaries results', 'Party agents key results per polling station with a photo of the form; roll up station → ward → constituency → live on the big screen.'], ['Opponents & IEBC register', 'Load IEBC registered voter counts and opponent data to track August properly.'], ['Delivery tracker', 'After the election: manifesto promises, status, evidence, citizen feedback.']];
-      return `<h2 style="margin-top:16px">Coming next</h2>${D.adminNav()}<div class="grid">${m.map(([t, d], i) => `<div class="card"><span class="pill info">Phase ${i < 2 ? 2 : 3}</span><h3 class="mt">${t}</h3><p class="mut">${d}</p></div>`).join('')}</div><p class="mut mt">Full specification is in docs/CONTRACT.md.</p>`;
+      const m = [['Opinion polls', 'Candidates required. Results hidden until you vote. Opens and closes with isNomCampaign. Auto-blackout around election days.'], ['Party primaries results', 'Party agents key results per polling station with a photo of the form; roll up station → ward → constituency → live on the big screen.'], ['Opponents & IEBC register', 'Load IEBC registered voter counts and opponent data to track August properly.'], ['Delivery tracker', 'After the election: manifesto promises, status, evidence, citizen feedback.']];
+      return `<h2 style="margin-top:16px">Coming next</h2>${D.adminNav()}<div class="grid">${m.map(([t, d], i) => `<div class="card"><span class="pill info">Phase ${i < 1 ? 2 : 3}</span><h3 class="mt">${t}</h3><p class="mut">${d}</p></div>`).join('')}</div><p class="mut mt">Full specification is in docs/CONTRACT.md.</p>`;
     }
   });
 })();

@@ -15,6 +15,7 @@ const rootH = require('./handlers/root');
 const pub = require('./handlers/public');
 const meH = require('./handlers/me');
 const asp = require('./handlers/aspirants');
+const vox = require('./handlers/voices');
 
 // auth: 'none' | 'user' (any signed-in) ; roles are enforced inside handlers; strict = check token revocation
 const ROUTES = {
@@ -24,6 +25,15 @@ const ROUTES = {
   'GET /public/aspirants': { h: asp.publicList, auth: 'none', cache: 'public, max-age=30, s-maxage=60' },
   'GET /public/aspirant': { h: asp.publicOne, auth: 'none', cache: 'public, max-age=30, s-maxage=60' },
   'GET /public/aspirant-photo': { h: asp.publicPhoto, auth: 'none', cache: 'public, max-age=3600, s-maxage=3600' },
+  'GET /public/updates': { h: asp.publicUpdates, auth: 'none', cache: 'public, max-age=30, s-maxage=60' },
+  'POST /voices/send': { h: vox.send, auth: 'user' },
+  'POST /voices/mine': { h: vox.mine, auth: 'user' },
+  'POST /events/rsvp': { h: vox.rsvp, auth: 'user' },
+  'POST /admin/aspirants/posts': { h: vox.postList, auth: 'user', strict: true },
+  'POST /admin/aspirants/post-add': { h: vox.postAdd, auth: 'user', strict: true },
+  'POST /admin/aspirants/post-remove': { h: vox.postRemove, auth: 'user', strict: true },
+  'POST /admin/voices/list': { h: vox.inbox, auth: 'user', strict: true },
+  'POST /admin/voices/act': { h: vox.act, auth: 'user', strict: true },
   'POST /admin/aspirants/list': { h: asp.list, auth: 'user', strict: true },
   'POST /admin/aspirants/get': { h: asp.get, auth: 'user', strict: true },
   'POST /admin/aspirants/create': { h: asp.create, auth: 'user', strict: true },
@@ -54,7 +64,7 @@ const ROUTES = {
   'POST /root/logs/audit': { h: rootH.listAudit, auth: 'user', strict: true },
   'POST /log/error': { h: clientError, auth: 'optional' }
 };
-// Reserved for later phases (see CONTRACT.md section 11): voices/editor posts, polls, primaries results.
+// Reserved for later phases (see CONTRACT.md section 11): editor extras, polls, primaries results.
 const LATER = [/^\/editor/, /^\/polls/, /^\/results/, /^\/stations/];
 
 async function clientError(ctx, body) {

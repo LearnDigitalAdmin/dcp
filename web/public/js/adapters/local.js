@@ -9,7 +9,7 @@
   const SUR = 'KAMAU MWANGI NJOROGE KARIUKI MAINA GITHINJI WAWERU KIMANI MUTUA OTIENO OCHIENG ODHIAMBO KIPROTICH KOECH LEKISHON MUSYOKA WAFULA BARASA ABDI HASSAN KIRUI NDUNGU CHEGE'.split(' ');
   const GIV = 'JOHN MARY PETER JANE GRACE DAVID FAITH JOSEPH ESTHER SAMUEL LUCY JAMES ANN BRIAN MERCY KEVIN WANJIRU NJERI WAMBUI ACHIENG AKINYI CHEBET NASERIAN TABITHA PAUL SIMON NANCY IRENE'.split(' ');
   const REGS = ['Faith W.', 'Kevin O.', 'Naserian L.', 'Brian K.', 'Mercy A.', 'Peter M.'];
-  const DEF_FLAGS = { lockdown: false, readOnly: false, kill: { selfRegister: false, adminRegister: false, import: false, signIn: false, referrals: false, points: false, publicStats: false, bigScreen: false, polls: false, voting: false, results: false, resultsPublic: false, uploads: false, export: false, aspirants: false, aspirantEdit: false }, isNomCampaign: false, nominationDate: '2027-05-08', electionDate: '2027-08-10', target: 20000, requirePhoneLast4: false, liveBoost: false };
+  const DEF_FLAGS = { lockdown: false, readOnly: false, kill: { selfRegister: false, adminRegister: false, import: false, signIn: false, referrals: false, points: false, publicStats: false, bigScreen: false, polls: false, voting: false, results: false, resultsPublic: false, uploads: false, export: false, aspirants: false, aspirantEdit: false, voices: false, updates: false }, isNomCampaign: false, nominationDate: '2027-05-08', electionDate: '2027-08-10', target: 20000, requirePhoneLast4: false, liveBoost: false };
 
   let M = [], idx = new Map(), added = [], users = [], me = null, simT = null, flagsC = null;
   const geo = () => D.geo;
@@ -66,6 +66,10 @@
   const asps = () => D.store.get('aspirants', {});
   const saveAsps = o => D.store.set('aspirants', o);
   const pubOpen = () => { const f = flags(); if (f.kill.aspirants || f.lockdown) throw err('FEATURE_OFF', 503, 'Aspirant pages are paused by HQ'); };
+  const posts = () => D.store.get('posts', {}), voices = () => D.store.get('voices', []), rsvps = () => D.store.get('rsvps', {});
+  const uidNew = () => Math.random().toString(16).slice(2, 12).padEnd(10, '0') + Date.now().toString(16).slice(-10).padStart(10, '0');
+  const open = k => { const f = flags(); if (D.role() !== 'root' && (f.lockdown || f.readOnly || f.kill[k])) throw err('FEATURE_OFF', 503, 'This is paused by HQ'); };
+  const joined = () => { if (D.role() !== 'member' && D.state.session) throw err('FORBIDDEN', 403, 'Only joined members can do this, not staff accounts'); if (!me) throw err('JOIN_FIRST', 403, 'Join the movement first: only members can do this'); };
   function actor() {
     const role = D.role(); if (!['root', 'special', 'candidate'].includes(role)) throw err('FORBIDDEN', 403, 'Not allowed');
     if (role !== 'candidate') return { role };
@@ -254,7 +258,9 @@
     },
     /* ---- aspirants (same rules as the server, from shared/aspirant.js) ---- */
     async aspirants() { await lat(40); pubOpen(); return Object.entries(asps()).filter(([, a]) => a.status === 'active').map(([id, a]) => AS.card(id, a)).sort((x, y) => x.name.localeCompare(y.name)); },
-    async aspirant(id) { await lat(40); pubOpen(); const a = asps()[id]; if (!a || a.status !== 'active') throw err('NOT_FOUND', 404, 'Profile not available'); return AS.publicProfile(id, a, new Date().getFullYear()); },
+    async aspirant(id) { await lat(40); pubOpen(); const a = asps()[id]; if (!a || a.status !== 'active') throw err('NOT_FOUND', 404, 'Profile not available'); const off = flags().kill.updates;
+      const going = {}; Object.entries(rsvps()).forEach(([k, l]) => { going[k] = l.length; });
+      return { ...AS.publicProfile(id, a, new Date().getFullYear()), posts: off ? [] : AS.visiblePosts(posts()[id], AS.today()), going: off ? {} : going }; },
     photoUrl: x => (x.photoV && (asps()[x.aid] || {}).photo) || '',
     async adminAspirants() {
       await lat(40); const act = actor(), all = asps();
@@ -263,7 +269,7 @@
     },
     async adminAspirant(aid) {
       await lat(40); const { a, act } = openAsp(aid, 'view');
-      return { aspirant: { ...AS.publicProfile(aid, a, new Date().getFullYear()), status: a.status, ver: a.ver, wardCode: a.wardCode, memberName: a.name, photo: a.photo || '' }, agents: agentsOf(aid, a.editor), perms: { edit: AS.can(act, 'edit', aid), status: AS.can(act, 'status', aid), agents: AS.can(act, 'agents', aid), remove: AS.can(act, 'delete', aid) } };
+      return { aspirant: { ...AS.publicProfile(aid, a, new Date().getFullYear()), status: a.status, ver: a.ver, wardCode: a.wardCode, memberName: a.name, photo: a.photo || '' }, agents: agentsOf(aid, a.editor), perms: { post: AS.can(act, 'post', aid), edit: AS.can(act, 'edit', aid), status: AS.can(act, 'status', aid), agents: AS.can(act, 'agents', aid), remove: AS.can(act, 'delete', aid) } };
     },
     async createAspirant(p) {
       await lat(); const act = actor(); writable(act);
@@ -329,7 +335,67 @@
       await lat(); const { a } = openAsp(aid, 'delete');
       if (String(confirm || '').trim().toLowerCase() !== a.ballotName.toLowerCase()) throw err('BAD_REQUEST', 400, 'Type the aspirant\'s name exactly to confirm');
       const all = asps(); delete all[aid]; saveAsps(all);
+      const ps = posts(); delete ps[aid]; D.store.set('posts', ps); D.store.set('voices', voices().filter(v => v.aid !== aid));
       const l = admins(); l.forEach(x => { if (x.aid === aid) x.aid = null; }); saveAdmins(l); audit('aspirants.delete', a.ballotName); return { ok: true };
+    },
+    /* ---- voices & updates ---- */
+    async updates() {
+      await lat(40); pubOpen(); if (flags().kill.updates) throw err('FEATURE_OFF', 503, 'Campaign updates are paused by HQ');
+      const all = [], ps = posts();
+      Object.entries(asps()).filter(([, a]) => a.status === 'active').forEach(([aid, a]) => AS.wallItems(ps[aid], AS.today()).forEach(it => all.push({ ...it, aid, name: a.ballotName, position: a.position, areaCode: a.areaCode })));
+      return AS.visiblePosts(all, AS.today());
+    },
+    async rsvp(aid, id) {
+      await lat(60); open('updates'); pubOpen(); joined();
+      if (!(posts()[aid] || []).some(p => p.id === id && p.kind === 'event' && p.date >= AS.today()) || (asps()[aid] || {}).status !== 'active') throw err('NOT_FOUND', 404, 'That event is no longer open');
+      const all = rsvps(), l = all[id] || (all[id] = []), already = l.includes(D.state.session.uid);
+      if (!already) { l.push(D.state.session.uid); D.store.set('rsvps', all); award('event_rsvp'); }
+      return { already, going: l.length };
+    },
+    async sendVoice(aid, topic, text) {
+      await lat(); open('voices'); pubOpen();
+      const r = AS.validateVoice({ topic, text }); if (!r.ok) throw err('BAD_REQUEST', 400, r.errors[0].m);
+      joined(); const a = asps()[aid], w = geo().ward(me.w);
+      if (!a || a.status !== 'active') throw err('NOT_FOUND', 404, 'Aspirant not available');
+      if (!AS.livesIn({ wardCode: w.code, constCode: w.constCode, countyCode: w.countyCode }, a.position, a.areaCode)) throw err('FORBIDDEN', 403, 'Only members registered in this aspirant\'s area can send a message');
+      const l = voices(), uid = D.state.session.uid;
+      if (l.filter(v => v.uid === uid && Date.now() - v.t < 864e5).length >= AS.LIMITS.voicesPerDay) throw err('RATE_LIMITED', 429, `You can send ${AS.LIMITS.voicesPerDay} messages a day. Try again tomorrow.`);
+      l.unshift({ id: uidNew(), aid, to: a.ballotName, uid, name: me.dn, wardCode: me.w, village: me.v || '', ...r.value, status: 'new', reply: '', t: Date.now() });
+      D.store.set('voices', l); return { ok: true };
+    },
+    async myVoices() { await lat(60); const uid = (D.state.session || {}).uid; if (me) { me.vr = 0; save(); } return voices().filter(v => v.uid === uid && v.status !== 'removed').slice(0, 10); },
+    async adminPosts(aid) {
+      await lat(40); const { a, act } = openAsp(aid, 'view'), going = {}; Object.entries(rsvps()).forEach(([k, l]) => { going[k] = l.length; });
+      return { name: a.ballotName, status: a.status, items: posts()[aid] || [], going, perms: { post: AS.can(act, 'post', aid) } };
+    },
+    async publishPost(aid, post) {
+      await lat(); writable(openAsp(aid, 'post').act); open('updates');
+      const r = AS.validatePost(post, AS.today()); if (!r.ok) throw err('BAD_REQUEST', 400, r.errors[0].m);
+      const all = posts(), p = { id: uidNew(), ...r.value, at: Date.now() }, next = AS.addPost(all[aid], p, AS.today());
+      if (!next) throw err('CONFLICT', 409, 'Too many upcoming events. Remove one first.');
+      all[aid] = next; D.store.set('posts', all); audit('posts.add', p.kind); return { id: p.id };
+    },
+    async removePost(aid, id) { await lat(); writable(openAsp(aid, 'post').act); const all = posts(); all[aid] = (all[aid] || []).filter(p => p.id !== id); D.store.set('posts', all); audit('posts.remove', id); return { ok: true }; },
+    async voiceInbox(aid, f) {
+      await lat(60); const { a, act } = openAsp(aid, 'voices'), mine_ = voices().filter(v => v.aid === aid && v.status !== 'removed'), tally = { n: mine_.length, a: 0, topic: {} };
+      mine_.forEach(v => { tally.topic[v.topic] = (tally.topic[v.topic] || 0) + 1; if (v.reply) tally.a++; });
+      const rows = mine_.filter(v => (!f.wardCode || v.wardCode === f.wardCode) && (!f.onlyNew || v.status === 'new') && (!f.before || v.t < f.before)).slice(0, 30)
+        .map(v => ({ id: v.id, name: v.name, wardCode: v.wardCode, village: v.village, topic: v.topic, text: v.text, status: v.status, reply: v.reply, t: v.t }));
+      return { name: a.ballotName, rows, next: rows.length === 30 ? rows[29].t : null, tally, perms: { post: AS.can(act, 'post', aid) } };
+    },
+    async voiceAct(aid, id, action, reply) {
+      await lat(60); writable(openAsp(aid, 'post').act);
+      const l = voices(), v = l.find(x => x.id === id && x.aid === aid && x.status !== 'removed'); if (!v) throw err('NOT_FOUND', 404, 'Message not found');
+      if (action === 'read') { if (v.status === 'new') v.status = 'read'; }
+      else if (action === 'reply') {
+        const t = AS.clean(reply, AS.LIMITS.reply, true); if (t.length < 2) throw err('BAD_REQUEST', 400, 'Write a reply first');
+        if (!v.reply) { // badge and points for the member who sent it, even if they are signed out in this demo
+          const key = Object.keys(localStorage).find(k => k.startsWith('dcp.me:') && (D.store.get(k.slice(4), {}) || {}).uid === v.uid);
+          if (key) { const m = D.store.get(key.slice(4)); m.vr = (m.vr || 0) + 1; if (!flags().kill.points) { const pts = P.ACTIONS.opinion_approved.pts; m.pts += pts; (m.led = m.led || []).unshift({ a: 'opinion_approved', p: pts, t: Date.now(), label: P.ACTIONS.opinion_approved.label }); } D.store.set(key.slice(4), m); }
+        }
+        v.reply = t; v.status = 'answered';
+      } else v.status = 'removed';
+      D.store.set('voices', l); if (action !== 'read') audit('voices.' + action, id); return { ok: true };
     },
     async addVillage(wardCode, name) { name = V.normVillage(name); if (!name) throw err('BAD_REQUEST', 400, 'Name required'); geo().addVillage(wardCode, name); const l = D.store.get('villages', []); l.push([wardCode, name]); D.store.set('villages', l); audit('geo.addVillage', name); },
     async logs() { return { audit: D.store.get('audit', []), errors: D.store.get('errors', []) }; },

@@ -12,7 +12,9 @@
     SEN: { label: 'Senator', area: 'county' },
     GOV: { label: 'Governor', area: 'county' }
   };
-  const LIMITS = { ballotName: 60, slogan: 100, bio: 800, occupation: 80, education: 160, link: 200, head: 120, body: 2000, items: 20, photoBytes: 60 * 1024 };
+  const LIMITS = { ballotName: 60, slogan: 100, bio: 800, occupation: 80, education: 160, link: 200, head: 120, body: 2000, items: 20, photoBytes: 60 * 1024,
+    title: 100, post: 800, venue: 100, posts: 30, voiceMin: 10, voice: 280, reply: 500, voicesPerDay: 3 };
+  const TOPICS = ['Water', 'Roads', 'Jobs', 'Health', 'Education', 'Security', 'Farming & business', 'Other'];
   const LINKS = ['facebook', 'x', 'tiktok', 'instagram', 'website'];
   const STATUSES = ['draft', 'active', 'inactive'];
   const ID_RE = /^[a-f0-9]{20}$/;
@@ -91,8 +93,57 @@
     if (r !== 'candidate') return false;
     if (action === 'create') return !actor.aid;
     if (action === 'view') return !!actor.aid && actor.aid === aid;
-    if (action === 'edit') return !!actor.aid && actor.aid === aid && !!actor.isEditor;
+    if (action === 'voices') return !!actor.aid && actor.aid === aid;                       // read the inbox
+    if (action === 'edit' || action === 'post') return !!actor.aid && actor.aid === aid && !!actor.isEditor; // post: updates, events, replies
     return false;
+  }
+
+  /* ---------- campaign updates, events and member voices ---------- */
+  const today = now => new Date((now || Date.now()) + 3 * 3600e3).toISOString().slice(0, 10); // Kenya is UTC+3, all year
+
+  function validatePost(input, day) {
+    const i = input || {}, errors = [], kind = i.kind === 'event' ? 'event' : 'update';
+    const v = { kind, title: clean(i.title, LIMITS.title), body: clean(i.body, LIMITS.post, true), date: '', time: '', venue: '' };
+    if (!v.title) errors.push({ f: 'title', m: 'Add a headline' });
+    if (kind === 'update' && !v.body) errors.push({ f: 'body', m: 'Write the update' });
+    if (kind === 'event') {
+      v.date = V.parseDate(i.date) || '';
+      if (!v.date || v.date < day || v.date > `${+day.slice(0, 4) + 2}${day.slice(4)}`) errors.push({ f: 'date', m: 'Enter an upcoming event date (ddmmyyyy)' });
+      const t = String(i.time || '').trim();
+      if (t && !/^([01]\d|2[0-3]):[0-5]\d$/.test(t)) errors.push({ f: 'time', m: 'Time must look like 14:00, or be left blank' });
+      else v.time = t;
+      v.venue = clean(i.venue, LIMITS.venue);
+      if (!v.venue) errors.push({ f: 'venue', m: 'Say where the event is' });
+    }
+    return { ok: !errors.length, errors, value: v };
+  }
+  /** Upcoming events (soonest first), then updates (newest first). Past events drop off by themselves. */
+  function visiblePosts(items, day) {
+    const l = items || [];
+    return l.filter(p => p.kind === 'event' && p.date >= day).sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time))
+      .concat(l.filter(p => p.kind === 'update').sort((a, b) => b.at - a.at));
+  }
+  /** Bounded history: when full, the oldest thing that is not an upcoming event makes room. null = no room. */
+  function addPost(items, post, day) {
+    const l = [post].concat(items || []);
+    if (l.length <= LIMITS.posts) return l;
+    for (let i = l.length - 1; i > 0; i--) if (!(l[i].kind === 'event' && l[i].date >= day)) { l.splice(i, 1); return l; }
+    return null;
+  }
+  /** What one aspirant contributes to the home page: at most 3 short entries, so the public feed stays tiny. */
+  function wallItems(items, day) {
+    const l = visiblePosts(items, day), ev = l.filter(p => p.kind === 'event').slice(0, 2);
+    return ev.concat(l.filter(p => p.kind === 'update').slice(0, 3 - ev.length))
+      .map(p => ({ id: p.id, kind: p.kind, title: p.title, x: (p.body || '').slice(0, 120), date: p.date, time: p.time, venue: p.venue, at: p.at }));
+  }
+  const LINKISH = /(https?:\/\/|www\.|\b[a-z0-9-]+\.(com|net|org|ke|ly|me|io|info|xyz)\b)/i;
+  function validateVoice(input) {
+    const i = input || {}, errors = [], text = clean(i.text, LIMITS.voice + 1, true), topic = TOPICS.includes(i.topic) ? i.topic : '';
+    if (!topic) errors.push({ f: 'topic', m: 'Choose a topic' });
+    if (text.length < LIMITS.voiceMin) errors.push({ f: 'text', m: `Write at least ${LIMITS.voiceMin} characters` });
+    if (text.length > LIMITS.voice) errors.push({ f: 'text', m: `Keep it within ${LIMITS.voice} characters` });
+    if (LINKISH.test(text)) errors.push({ f: 'text', m: 'Links are not allowed' });
+    return { ok: !errors.length, errors, value: { topic, text } };
   }
 
   const displayName = (surname, other) => `${other} ${surname}`.toLowerCase().replace(/(^|[\s\-.])(\p{L})/gu, (m, a, b) => a + b.toUpperCase());
@@ -105,5 +156,5 @@
     publicPhone: a.publicPhone || '', links: a.links || {}, manifesto: (a.manifesto || []).map(x => ({ id: x.id, h: x.h, b: x.b })), updatedAt: a.updatedMs || 0
   });
 
-  return { POSITIONS, LIMITS, LINKS, STATUSES, ID_RE, clean, safeUrl, areas, areaName, areaCodes, livesIn, validateProfile, validateManifesto, can, displayName, card, publicProfile };
+  return { TOPICS, today, validatePost, visiblePosts, addPost, wallItems, validateVoice, POSITIONS, LIMITS, LINKS, STATUSES, ID_RE, clean, safeUrl, areas, areaName, areaCodes, livesIn, validateProfile, validateManifesto, can, displayName, card, publicProfile };
 });
