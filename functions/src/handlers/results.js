@@ -208,7 +208,11 @@ async function liveData(e, r) {
     return { roll: { w, c, k, n }, t, N, head, feed: Object.values(feed).sort((x, y) => y.q - x.q).slice(0, 8) };
   });
 }
-async function pubLive(ctx) { await gate(ctx); return buildLive(q1(ctx, 'e', C.ID.e), q1(ctx, 'r', C.ID.r)); }
+async function pubLive(ctx) {
+  await gate(ctx); const e = q1(ctx, 'e', C.ID.e), r = q1(ctx, 'r', C.ID.r), P = require('../lib/positions'), rc = raceOf(await metaOf(e), r);
+  if ((await P.offMap())[P.posOf(r, rc)]) throw E.conflict('HQ has switched off live streaming of this position for now.');
+  return buildLive(e, r);
+}
 /** The live payload for one race. Also used by the one-session TV links (handlers/screen.js). */
 async function buildLive(e, r) {
   const m = await metaOf(e), rc = raceOf(m, r), d = await liveData(e, r);

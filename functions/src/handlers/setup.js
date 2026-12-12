@@ -13,8 +13,7 @@ const A = require('./resultsAdmin');
 const geo = require('../shared/geo-nakuru');
 const { fs } = S;
 
-/* display order = importance order on the big screen */
-const POS = { pres: { label: 'President', lv: 'n', rank: 1 }, gov: { label: 'Governor', lv: 'k', rank: 2 }, sen: { label: 'Senator', lv: 'k', rank: 3 }, wr: { label: 'Woman Representative', lv: 'k', rank: 4 }, mp: { label: 'Member of National Assembly (MP)', lv: 'c', rank: 5 }, mca: { label: 'Member of County Assembly (MCA)', lv: 'w', rank: 6 } };
+const { POS } = require('../lib/positions');
 const CN = {}, KN = {}, CK = {}, WN = {}; for (const [kc, kn, cons] of geo.counties) { KN[kc] = kn; for (const [cc, cn, ws] of cons) { CN[cc] = cn; CK[cc] = kc; for (const w of ws) WN[w[0]] = w[1]; } }
 const clean = (s, n) => String(s == null ? '' : s).replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, n);
 const rootOnly = ctx => { requireRole(ctx.user, ['root']); guard(ctx.flags, { feature: null, mutating: true, role: 'root' }); };

@@ -170,7 +170,7 @@
   const scrCardHTML = () => sec('Big screens (TV, projector, HDMI laptop)', `
     <div class="note">A screen link is secret, shows <b>one device at a time</b>, and only ever shows results. Cable: open the link on a laptop wired to the TV. Wireless: send the link to the TV's browser. Kick the device, switch the link off, or get a fresh link at any time.</div>
     <div class="row mt">${inp('sc_nm', 'screen name', 12)}<select id="sc_e"><option value="">Auto: latest open election</option></select>${inp('sc_r', 'pin one race (blank = rotate)', 14)}${nv('sc_h', 'Valid hours', 24, 3)}<button class="btn pri" data-act="scNew">Create link</button></div>
-    <div id="rsl" class="mt"></div><div id="rsc" class="mt mut">Loading…</div>`);
+    <div id="rsl" class="mt"></div><div id="rsp" class="mt"></div><div id="rsc" class="mt mut">Loading…</div>`);
   function showLink(r) {
     sc.tok[r.id] = r.token; const l = link(r.token);
     $('#rsl').innerHTML = `<div class="note g"><b>Link (shown once):</b><br><code style="word-break:break-all;font-size:1.05em">${esc(l)}</code><div class="row mt"><button class="btn pri" data-act="scCopy" data-id="${r.id}">Copy link</button><button class="btn" data-act="scOpen" data-id="${r.id}">Open here (HDMI / cable)</button></div><div class="mut">Valid ${r.hours} h. Lost it? Press “New link” on the row below.</div></div>`;
@@ -180,10 +180,21 @@
     try {
       const [l, el] = await Promise.all([api('/root/screen', { action: 'list' }), api('/admin/results/election', { action: 'list' })]); const sel = $('#sc_e');
       if (sel && sel.options.length < 2) el.rows.forEach(x => { const o = document.createElement('option'); o.value = x.e; o.textContent = `${x.e} · ${x.name}`; sel.appendChild(o); });
-      $('#rsc').innerHTML = l.rows.length ? l.rows.map(x => `<div class="rank" style="grid-template-columns:1fr auto"><span><b>${esc(x.nm)}</b> ${chip(x.st === 'active' ? (x.inUse ? 'IN USE' : 'READY') : x.st.toUpperCase(), x.st === 'active' ? 'ok' : 'bad')} <small class="mut">${esc(x.e || 'auto')}${x.r ? ' · ' + esc(x.r) : ''} · until ${new Date(x.exp).toLocaleString('en-KE', { dateStyle: 'short', timeStyle: 'short' })}</small></span><span>
-        ${sc.tok[x.id] && x.st === 'active' ? `<button class="btn" data-act="scCopy" data-id="${x.id}">Copy</button><button class="btn" data-act="scOpen" data-id="${x.id}">Open here</button>` : ''}${x.st === 'active' ? `<button class="btn" data-act="scSet" data-id="${x.id}">Switch</button><button class="btn" data-act="scKick" data-id="${x.id}">Kick device</button><button class="btn" data-act="scNewLink" data-id="${x.id}">New link</button><button class="btn" data-act="scRevoke" data-id="${x.id}">Switch off</button>` : ''}</span></div>`).join('') + '<div class="mt"><button class="btn" data-act="scPurge">remove old links</button></div>' : 'No screen links yet.';
+      $('#rsp').innerHTML = `<div class="card"><b>Positions streaming (everywhere)</b><div class="mut">Untick a position to stop building and serving it on every big screen and the public live pages: saves cost. Result entry carries on as normal.</div><div class="row mt">${l.positions.map(p => `<label class="mut"><input type="checkbox" class="posck" data-k="${p.k}" ${l.off[p.k] ? '' : 'checked'}> ${esc(p.label)}</label>`).join('')}<button class="btn pri" data-act="posSave">Save</button></div></div>`;
+      const ctl = x => { const rs = l.races[x.eff] || []; return `<div class="row mt"><label class="mut">Show <select data-change="scRace" data-id="${x.id}"><option value="">Auto: by importance, rotating</option>${rs.map(r => `<option value="${esc(r.r)}" ${x.r === r.r ? 'selected' : ''}>${esc(r.pos)}${r.off ? ' (switched off)' : ''}</option>`).join('')}</select></label>
+        <label class="mut"><input type="checkbox" data-act="scUnder" data-id="${x.id}" ${x.u ? 'checked' : ''}> Lower races below (MP under Governor, MCAs under MP)</label>
+        <label class="mut">Change every <select data-change="scSec" data-id="${x.id}">${[10, 15, 20, 30, 45, 60].map(n => `<option value="${n}" ${x.sec === n ? 'selected' : ''}>${n}s</option>`).join('')}</select></label>
+        <button class="btn ${x.hold ? 'pri' : ''}" data-act="scHold" data-id="${x.id}" data-h="${x.hold ? 0 : 1}">${x.hold ? 'Standby ON: show results' : 'Standby screen'}</button></div>`; };
+      $('#rsc').innerHTML = l.rows.length ? l.rows.map(x => `<div class="card mb"><div class="rank" style="grid-template-columns:1fr auto"><span><b>${esc(x.nm)}</b> ${chip(x.st === 'active' ? (x.inUse ? 'IN USE' : 'READY') : x.st.toUpperCase(), x.st === 'active' ? 'ok' : 'bad')} <small class="mut">${esc(x.e || 'auto: latest open election')} · until ${new Date(x.exp).toLocaleString('en-KE', { dateStyle: 'short', timeStyle: 'short' })}</small></span><span>
+        ${sc.tok[x.id] && x.st === 'active' ? `<button class="btn" data-act="scCopy" data-id="${x.id}">Copy</button><button class="btn" data-act="scOpen" data-id="${x.id}">Open here</button>` : ''}${x.st === 'active' ? `<button class="btn" data-act="scKick" data-id="${x.id}">Kick device</button><button class="btn" data-act="scNewLink" data-id="${x.id}">New link</button><button class="btn" data-act="scRevoke" data-id="${x.id}">Switch off</button>` : ''}</span></div>${x.st === 'active' ? ctl(x) : ''}</div>`).join('') + '<div class="mt"><button class="btn" data-act="scPurge">remove old links</button></div>' : 'No screen links yet.';
     } catch (e) { $('#rsc').innerHTML = `<div class="note r">${esc(e.message)}</div>`; }
   }
+  const scSet = (id, o, m) => run(async () => { await api('/root/screen', { action: 'set', id, ...o }); scrLoad(); }, m || 'Screen updated within a few seconds');
+  D.act('scRace', el => scSet(el.dataset.id, { r: el.value }));
+  D.act('scSec', el => scSet(el.dataset.id, { sec: Number(el.value) }));
+  D.act('scUnder', el => scSet(el.dataset.id, { u: el.checked }));
+  D.act('scHold', el => scSet(el.dataset.id, { hold: el.dataset.h === '1' }));
+  D.act('posSave', () => run(async () => { const off = [...document.querySelectorAll('.posck')].filter(x => !x.checked).map(x => x.dataset.k); await api('/root/screen', { action: 'posOff', off }); scrLoad(); }, 'Saved: switched-off positions stop streaming within seconds'));
   const copy = t => (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(t).then(() => D.toast('Link copied')).catch(() => prompt('Copy this link', t)) : prompt('Copy this link', t));
   D.act('scNew', () => run(async () => { const r = await api('/root/screen', { action: 'create', nm: val('sc_nm'), e: val('sc_e'), r: val('sc_r').trim(), hours: Number(val('sc_h')) || 24 }); showLink(r); scrLoad(); }));
   D.act('scCopy', el => copy(link(sc.tok[el.dataset.id])));
@@ -191,7 +202,6 @@
   D.act('scKick', el => run(async () => { await api('/root/screen', { action: 'kick', id: el.dataset.id }); scrLoad(); }, 'Device kicked: the next device can take the seat'));
   D.act('scRevoke', el => { if (!confirm('Switch this link off for good? The screen goes blank on its next refresh.')) return; run(async () => { await api('/root/screen', { action: 'revoke', id: el.dataset.id }); delete sc.tok[el.dataset.id]; scrLoad(); }, 'Link switched off'); });
   D.act('scNewLink', el => run(async () => { const r = await api('/root/screen', { action: 'rotate', id: el.dataset.id }); delete sc.tok[el.dataset.id]; showLink(r); scrLoad(); }, 'Old link is dead; new link below'));
-  D.act('scSet', el => { const e = prompt('Election id to show (blank = latest open election)'); if (e === null) return; const r = prompt('Pin one race id (blank = rotate through all races)'); if (r === null) return; run(async () => { await api('/root/screen', { action: 'set', id: el.dataset.id, e: e.trim(), r: r.trim() }); scrLoad(); }, 'Screen updated'); });
   D.act('scPurge', () => run(async () => { await api('/root/screen', { action: 'purge' }); scrLoad(); }));
 
   /* ================= big screen ================= */

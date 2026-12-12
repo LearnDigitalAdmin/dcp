@@ -112,7 +112,7 @@ test('a TV link: only the hash is stored, one device at a time, kick / revoke / 
   const c = await ok('root', '/root/screen', { action: 'create', nm: 'Hall TV', e: D, hours: 2 }); K = c.token; assert.match(K, /^[A-Za-z0-9_-]{32}$/);
   assert.ok(!JSON.stringify(rv('adm')).includes(K), 'the token itself is never stored');
   const a = await poll(K, 'deviceAAAA1'); assert.equal(a.status, 200); assert.equal(a.body.e, D); assert.equal(a.body.demo, true); assert.ok(a.body.live.nodes.c['168']); assert.ok(a.body.races.length >= 1);
-  const same = await poll(K, 'deviceAAAA1', { seq: a.body.seq, r: a.body.r, e: D, st: a.body.state }); assert.equal(same.body.same, true);
+  const same = await poll(K, 'deviceAAAA1', { seq: a.body.seq, r: a.body.r, e: D, st: a.body.state, cv: a.body.cv }); assert.equal(same.body.same, true);
   const b = await poll(K, 'deviceBBBB2'); assert.equal(b.status, 409); assert.equal(b.body.error.code, 'IN_USE');
   await ok('root', '/root/screen', { action: 'kick', id: c.id });
   assert.equal((await poll(K, 'deviceBBBB2')).status, 200);
