@@ -21,7 +21,7 @@
       if (['root', 'special'].includes(D.role())) return;
       try { H = await api('/results/home', {}); } catch (e) { $('#rh').innerHTML = `<div class="note r">${esc(e.message)}</div>`; return; }
       if (H.frozen) { $('#rh').innerHTML = '<div class="note r"><b>Your account is frozen by HQ.</b> Contact your supervisor.</div>'; return; }
-      $('#rh').innerHTML = H.elections.length ? H.elections.map(el => `<div class="card mb"><h3>${esc(el.name)} ${tyBadge(el.ty)} ${el.st === 'closed' ? chip('CLOSED', 'bad') : ''}</h3>${(el.centres || []).map(c => `<div class="note mt"><b>Set my station</b>: ${esc(c.name)}${c.ns ? ' · streams 01–' + String(c.ns).padStart(2, '0') : ''}<div class="row mt"><input id="cl_${esc(c.st)}" placeholder="stream no. e.g. 05" style="width:11rem" inputmode="text"><button class="btn xs pri" data-act="rsClaim" data-e="${el.e}" data-st="${esc(c.st)}">Cover this stream</button></div><div class="mut mt">${c.claimed.length ? c.claimed.map(x => x.mine ? `<span class="rchip ok">${esc(x.sn)} (mine) <a href="#" data-act="rsUnclaim" data-e="${el.e}" data-st="${esc(c.st)}" data-sn="${esc(x.sn)}">✕</a></span>` : `<span class="rchip">${esc(x.sn)} taken</span>`).join(' ') : 'No streams covered yet.'}</div></div>`).join('')}${el.units.map(u => `<div class="mt"><b>${esc(u.label)}</b> <span class="mut">registered ${fmt(u.reg)}</span>${u.races.map(r => `<div class="rank" style="grid-template-columns:1fr auto auto"><span>${esc(r.pos)}</span>${chip(...STAT[r.s || 0])}${r.s || el.st !== 'open' ? '' : `<a class="btn xs pri" href="#/results/enter?e=${el.e}&r=${r.r}&u=${encodeURIComponent(uStr(u.u))}">Enter</a>`}</div>`).join('')}</div>`).join('')}</div>`).join('') : '<div class="note">No election is open for you right now.</div>';
+      $('#rh').innerHTML = H.elections.length ? H.elections.map(el => `<div class="card mb"><h3>${esc(el.name)} ${tyBadge(el.ty)} ${el.st === 'closed' ? chip('CLOSED', 'bad') : ''}</h3>${(el.centres || []).filter(c => !c.one).map(c => `<div class="note mt"><b>Set my station</b>: ${esc(c.name)}${c.ns ? ' · streams 01–' + String(c.ns).padStart(2, '0') : ''}<div class="row mt"><input id="cl_${esc(c.st)}" placeholder="stream no. e.g. 05" style="width:11rem" inputmode="text"><button class="btn xs pri" data-act="rsClaim" data-e="${el.e}" data-st="${esc(c.st)}">Cover this stream</button></div><div class="mut mt">${c.claimed.length ? c.claimed.map(x => x.mine ? `<span class="rchip ok">${esc(x.sn)} (mine) <a href="#" data-act="rsUnclaim" data-e="${el.e}" data-st="${esc(c.st)}" data-sn="${esc(x.sn)}">✕</a></span>` : `<span class="rchip">${esc(x.sn)} taken</span>`).join(' ') : 'No streams covered yet.'}</div></div>`).join('')}${el.units.map(u => `<div class="mt"><b>${esc(u.label)}</b> <span class="mut">registered ${fmt(u.reg)}</span>${u.races.map(r => `<div class="rank" style="grid-template-columns:1fr auto auto"><span>${esc(r.pos)}</span>${chip(...STAT[r.s || 0])}${r.s || el.st !== 'open' ? '' : `<a class="btn xs pri" href="#/results/enter?e=${el.e}&r=${r.r}&u=${encodeURIComponent(uStr(u.u))}">Enter</a>`}</div>`).join('')}</div>`).join('')}</div>`).join('') : '<div class="note">No election is open for you right now.</div>';
     }
   });
 
@@ -35,13 +35,13 @@
     for (let q = 0.8, i = 0; i < 8; i++, q = Math.max(0.4, q - 0.07), sc *= 0.9) { const c = document.createElement('canvas'); c.width = Math.round(bmp.width * sc); c.height = Math.round(bmp.height * sc); c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); const d = c.toDataURL('image/jpeg', q); if (d.length * 0.75 < 600 * 1024) return d; }
     throw new Error('Photo too large: step back a little and retake');
   }
-  const readForm = () => { const n = id => { const v = val(id).trim(); return v === '' ? NaN : Number(v); }; const votes = {}; X.race.cands.forEach(c => { votes[c.id] = n('v_' + c.id); }); const f = { cast: n('f_cast'), rej: val('f_rej').trim() === '' ? 0 : n('f_rej'), votes }; if (X.u.k === 's') f.reg = n('f_reg'); return f; };
+  const readForm = () => { const n = id => { const v = val(id).trim(); return v === '' ? NaN : Number(v); }; const votes = {}; X.race.cands.forEach(c => { votes[c.id] = n('v_' + c.id); }); const f = { cast: n('f_cast'), rej: val('f_rej').trim() === '' ? 0 : n('f_rej'), votes }; if (X.u.k === 's') f.reg = X.lock ? X.reg : n('f_reg'); return f; };
   function sumHTML() {
     const f = readForm(), vs = Object.values(f.votes), valid = vs.reduce((a, b) => a + (b || 0), 0), un = (f.cast || 0) - valid - (f.rej || 0);
     return `<div class="note ${un < 0 || f.cast > (f.reg || X.reg) ? 'r' : ''}">Valid votes <b>${fmt(valid)}</b> · rejected ${fmt(f.rej || 0)} · cast ${fmt(f.cast || 0)} of ${fmt(f.reg || X.reg || 0)} registered (${P(f.reg ? (f.cast || 0) / f.reg : null)}) · unaccounted <b>${un}</b></div>`;
   }
   function fields(show) {
-    return (X.u.k === 's' ? `<div class="rrow"><label><b>Registered voters in this stream</b><br><small class="mut">from the form (centre total ${fmt(X.reg)})</small></label><input class="rin" id="f_reg" inputmode="numeric" autocomplete="off"></div>` : '') + `<div class="rrow"><label><b>Total ballots cast</b></label><input class="rin" id="f_cast" inputmode="numeric" autocomplete="off"></div><div class="rrow"><label>Rejected / spoilt</label><input class="rin" id="f_rej" inputmode="numeric" autocomplete="off" placeholder="0"></div>` +
+    return (X.u.k === 's' && X.lock ? `<div class="rrow"><label><b>Registered voters</b><br><small class="mut">set by HQ</small></label><b class="rin" style="border:0">${fmt(X.reg)}</b></div>` : X.u.k === 's' ? `<div class="rrow"><label><b>Registered voters in this stream</b><br><small class="mut">from the form (centre total ${fmt(X.reg)})</small></label><input class="rin" id="f_reg" inputmode="numeric" autocomplete="off"></div>` : '') + `<div class="rrow"><label><b>Total ballots cast</b></label><input class="rin" id="f_cast" inputmode="numeric" autocomplete="off"></div><div class="rrow"><label>Rejected / spoilt</label><input class="rin" id="f_rej" inputmode="numeric" autocomplete="off" placeholder="0"></div>` +
       X.race.cands.map(c => `<div class="rrow"><label><b>${esc(c.n)}</b> <small class="mut">${esc(c.p)}</small></label><input class="rin ${c.o ? 'own' : ''}" id="v_${c.id}" inputmode="numeric" autocomplete="off"></div>`).join('') + (show ? '<div id="rsum"></div>' : '');
   }
   function draw() {
@@ -53,7 +53,7 @@
     else m.innerHTML = `${head}<div class="note g"><b>Sealed ✓</b> Entry #${X.seq}. These numbers can no longer be changed by anyone.<div class="mut">Receipt ${esc(String(X.hash).slice(0, 12))}${X.flags && X.flags.length ? ' · flagged for review: ' + esc(X.flags.join(', ')) : ''}</div></div><a class="btn pri mt" href="#/results">Back</a>`;
     if (s === 'one') $('#rsum').innerHTML = sumHTML();
   }
-  const call = async (path, extra) => api(path, { e: X.e, r: X.r, u: X.u, ...extra }, { retries: 0 });
+  const call = async (path, extra) => { for (let i = 0; ; i++) { try { return await api(path, { e: X.e, r: X.r, u: X.u, ...extra }, { retries: 0 }); } catch (e) { if (!(e && (e.code === 'BUSY' || e.status === 429)) || i >= 6) throw e; await new Promise(r => setTimeout(r, 2500 * (i + 1))); } } };   // busy: wait and retry, numbers stay on screen
   D.view('/results/enter', {
     render() { return '<div class="card mt" id="rent"><div class="mut">Loading…</div></div>'; },
     async mount(root, q) {
@@ -61,7 +61,7 @@
         if (!H) H = await api('/results/home', {});
         const el = H.elections.find(x => x.e === q.e), u = q.u && uObj(q.u), un = el && u && el.units.find(x => uStr(x.u) === uStr(u)), rc = un && un.races.find(x => x.r === q.r);
         if (!rc) throw new Error('Not available for you');
-        X = { e: q.e, r: q.r, u, label: un.label, reg: un.reg, rq: el.rq, race: rc, step: el.rq ? 'photo' : 'one', ph: null, tok: null, f1: null };
+        X = { e: q.e, r: q.r, u, label: un.label, reg: un.reg, lock: !!un.lock, rq: el.rq, race: rc, step: el.rq ? 'photo' : 'one', ph: null, tok: null, f1: null };
       } catch (e) { $('#rent').innerHTML = `<div class="note r">${esc(e.message)}</div><a class="btn" href="#/results">Back</a>`; return; }
       draw();
       root.oninput = () => { if (X.step === 'one' && $('#rsum')) $('#rsum').innerHTML = sumHTML(); };

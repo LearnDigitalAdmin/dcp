@@ -38,7 +38,7 @@
     const c = W.chk;
     h += sec(3, 'Review and create', `<div class="row"><button class="btn" data-act="swCheck">Check</button>${isRoot() ? `<button class="btn pri" data-act="swSave">${W.e ? 'Update draft' : 'Create election'}</button>` : '<span class="mut">Only root can create.</span>'}</div>` +
       (c ? `<div class="mt"><b>${esc(c.name)}</b>: ${c.races} races, ${c.candidates} candidates ${c.filled && c.filled.length ? chip(c.filled.length + ' primary winners added', 'ok') : ''}</div>${(c.warnings || []).map(x => `<div class="note r mt">${esc(x)}</div>`).join('')}${c.warnings && c.warnings.length && isRoot() ? '<div class="mt"><button class="btn" data-act="swSave" data-force="1">Create anyway (skip those races)</button></div>' : ''}` : '') + (W.e ? `<div class="note g mt">Saved as draft <b>${esc(W.e)}</b>. Next: add the polling centres below.</div>` : ''));
-    h += centresCard(); h += winnersCard(); return h;
+    h += centresCard(); h += candsCard(); h += winnersCard(); h += presetCard(); return h;
   }
   function centresCard() {
     const dr = drafts(); if (!dr.length) return sec(4, 'Polling centres and registered voters', '<div class="mut">Create a draft election first.</div>');
@@ -56,11 +56,35 @@
   }
   const wn = w => { for (const c of W.meta.consts) { const x = c.wards.find(k => k.w === w); if (x) return x.n; } return w; };
   const gridHTML = () => `<div class="mt"><b>Saved centres</b> (change a number, then Save changes)<table class="tbl" style="width:100%"><tr><th>Centre</th><th>Ward</th><th>Registered</th><th>Streams</th></tr>${W.grid.map((r, i) => `<tr><td>${esc(r.n)}</td><td>${esc(wn(r.w))}</td><td><input data-g="${i}" data-gf="reg" value="${r.reg}" inputmode="numeric" style="width:5rem"></td><td><input data-g="${i}" data-gf="ns" value="${r.ns || 1}" inputmode="numeric" style="width:3rem"></td></tr>`).join('')}</table><button class="btn pri mt" data-act="cpGridSave">Save changes</button></div>`;
-  const readyHTML = () => { const r = W.rd; return `<div class="mt"><b>${esc(r.name)}</b>: ${r.races} races${r.consts.map(c => `<div>${c.centres ? chip('OK', 'ok') : chip('MISSING', 'bad')} ${esc(c.n)}: ${fmt(c.centres)} centres, ${fmt(c.registered)} registered${c.emptyWards.length ? `<div class="mut">No centres yet in: ${esc(c.emptyWards.join(', '))}</div>` : ''}</div>`).join('')}${isRoot() ? `<div class="mt"><button class="btn ${r.ok ? 'pri' : ''}" data-act="cpOpen" ${r.ok ? '' : 'disabled'}>Open election for results</button> <span class="mut">After this, centres and candidates are locked.</span></div>` : ''}</div>`; };
+  const readyHTML = () => { const r = W.rd; return `<div class="mt"><b>${esc(r.name)}</b>: ${r.races} races${r.consts.map(c => `<div>${c.centres ? chip('OK', 'ok') : chip('MISSING', 'bad')} ${esc(c.n)}: ${fmt(c.centres)} centres, ${fmt(c.registered)} registered${c.emptyWards.length ? `<div class="mut">No centres yet in: ${esc(c.emptyWards.join(', '))}</div>` : ''}</div>`).join('')}${loadHTML(r)}${valHTML(r)}${isRoot() ? `<div class="mt"><button class="btn ${r.canOpen ? 'pri' : ''}" data-act="cpOpen" ${r.canOpen ? '' : 'disabled'}>Open election for results</button> <span class="mut">After this, centres and candidates are locked.</span>${!r.canOpen && r.ok ? ' <a href="#" data-act="cpOverride" class="mut">Override (root, reason required)</a>' : ''}</div>` : ''}</div>`; };
+  const loadHTML = r => { const l = r.load; if (!l) return ''; return `<div class="mt">${chip(l.level === 'ok' ? 'Load OK' : l.level === 'warn' ? 'Heavy' : 'Too big', l.level === 'ok' ? 'ok' : 'bad')} about ${fmt(l.results)} results to key, roughly ${fmt(l.writes)} database writes (${l.pct}% of the free daily quota).${l.level !== 'ok' ? ' <span class="mut">Consider opening in stages (fewer constituencies per day).</span>' : ''}</div>`; };
+  const valHTML = r => { const v = r.val || {}, st = v.state, ck = `<label class="mt" style="display:block"><input type="checkbox" id="vl_ok"> I checked every name and number against the source documents</label>`;
+    const box = b => `<div class="note mt"><b>Setup check</b> ${b}</div>`;
+    if (st === 'ok') return `<div class="mt">${chip('Setup validated', 'ok')}${v.legacy ? '' : ' <span class="mut">Any change to centres or candidates asks for a new check.</span>'}</div>`;
+    if (st === 'none' || st === 'stale') return box(`${st === 'stale' ? '<div class="mut">Something changed after the last confirmation. Confirm again.</div>' : '<div class="mut">Step 1 of 2: confirm the values are right. Then wait a few minutes and re-type the key numbers without looking.</div>'}${ck}<button class="btn pri mt" data-act="vlStart">Confirm setup</button>`);
+    if (st === 'wait') return box(`<div class="mut">Step 2 of 2 opens in about <b>${v.left}</b> min. Come back, then re-type the numbers from the paper documents, not from this screen.</div><button class="btn mt" data-act="cpReady">Refresh</button>`);
+    if (st === 'locked') return box(`<div class="note r">Too many wrong tries.</div>${isRoot() ? '<button class="btn mt" data-act="vlReset">Reset check</button>' : '<div class="mut">Ask root to reset it.</div>'}`);
+    const rc = (W.vr || []).map(x => `<div class="mt"><b>${esc(x.pos)}</b> <span class="mut">(type all the candidate names, one per line)</span><textarea id="vx_${esc(x.r)}" rows="${Math.min(6, x.n + 1)}" style="width:100%"></textarea></div>`).join('');
+    return box(`<div class="mut">Step 2 of 2: type these from the source documents, without looking. ${v.left} tries left.</div><div class="row mt"><label>Polling centres <input id="vl_c" inputmode="numeric" style="width:6rem"></label><label>Total registered voters <input id="vl_r" inputmode="numeric" style="width:8rem"></label></div>${rc}<button class="btn pri mt" data-act="vlCheck">Check</button>`); };
+
+  /* opponents: HQ keys the whole field once; agents only type numbers */
+  function candsCard() {
+    const dr = drafts(); if (!dr.length) return sec(5, 'Opponents and candidates', '<div class="mut">Create a draft election first.</div>');
+    if (!W.kE || !dr.some(x => x.e === W.kE)) { W.kE = W.cE && dr.some(x => x.e === W.cE) ? W.cE : dr[0].e; W.kD = null; }
+    const d = W.kD;
+    return sec(5, 'Opponents and candidates', `<div class="row"><select data-change="kpEl">${dr.map(x => `<option value="${x.e}" ${x.e === W.kE ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>${d ? `<select data-change="kpRace">${d.races.map(x => `<option value="${esc(x.r)}" ${x.r === W.kR ? 'selected' : ''}>${esc(x.pos)}</option>`).join('')}</select>` : '<button class="btn" data-act="kpLoad">Load races</button>'}</div>
+      ${d && W.kR ? `<textarea id="kpText" rows="6" style="width:100%" placeholder="One name per line${d.type === 'general' ? ', party after a comma' : ''}">${esc(d.races.find(x => x.r === W.kR).cands.map(c => c.n + (d.type === 'general' ? ', ' + c.p : '')).join('\n'))}</textarea><div class="row mt">${isRoot() ? '<button class="btn pri" data-act="kpSave">Save candidates</button>' : '<span class="mut">Only root can save changes.</span>'}</div>` : ''}`, 'Key every opponent here once. Agents then only enter numbers. Saving a change voids any earlier setup confirmation.');
+  }
+  /* what can be preset + safety limits */
+  function presetCard() {
+    const f = W.fields, l = W.loadCfg;
+    return sec(7, 'What can be preset, and safety limits', `${f ? `<table class="tbl" style="width:100%"><tr><th>Field</th><th>Who</th><th>When</th></tr>${f.map(x => `<tr><td><b>${esc(x.label)}</b><div class="mut">${esc(x.note)}</div></td><td>${esc(x.who)}</td><td>${esc(x.when)}</td></tr>`).join('')}</table>` : '<button class="btn" data-act="prShow">Show the list</button>'}
+      ${l ? `<div class="row mt"><label>Submissions per minute (ceiling) <input id="ld_cap" value="${l.cap}" inputmode="numeric" style="width:5rem"></label><label>Minutes to wait before blind re-entry <input id="ld_wait" value="${l.waitMin}" inputmode="numeric" style="width:4rem"></label>${isRoot() ? '<button class="btn" data-act="ldSave">Save</button>' : ''}</div><div class="mut">Allowed ${l.min} to ${l.max} per minute. When the ceiling is reached agents see "busy" and their app retries by itself.</div>` : ''}`, 'Root or special can set the values in advance. After confirmation they are checked again by blind re-entry.');
+  }
   function winnersCard() {
-    const prim = W.meta.elections.filter(x => x.type === 'primary' && x.state !== 'draft'); if (!prim.length) return sec(5, 'Primary winners', '<div class="mut">Winners appear here once a primary is closed.</div>');
+    const prim = W.meta.elections.filter(x => x.type === 'primary' && x.state !== 'draft'); if (!prim.length) return sec(6, 'Primary winners', '<div class="mut">Winners appear here once a primary is closed.</div>');
     if (!W.wE) W.wE = prim[0].e; const rows = W.wRows;
-    return sec(5, 'Primary winners', `<div class="row"><select data-change="wpEl">${prim.map(x => `<option value="${x.e}" ${x.e === W.wE ? 'selected' : ''}>${esc(x.name)} (${x.state})</option>`).join('')}</select>${isRoot() ? '<button class="btn" data-act="wpCompute">Recalculate</button>' : ''}</div>` +
+    return sec(6, 'Primary winners', `<div class="row"><select data-change="wpEl">${prim.map(x => `<option value="${x.e}" ${x.e === W.wE ? 'selected' : ''}>${esc(x.name)} (${x.state})</option>`).join('')}</select>${isRoot() ? '<button class="btn" data-act="wpCompute">Recalculate</button>' : ''}</div>` +
       (rows ? `<table class="tbl mt" style="width:100%"><tr><th>Race</th><th>Winner</th><th>Votes</th><th>Share</th><th>Lead</th><th></th></tr>${rows.map(w => `<tr><td>${esc(w.pos)}</td><td>${w.n ? `<b>${esc(w.n)}</b>` : chip(w.tie ? 'TIE / no votes' : '-', 'bad')}</td><td>${fmt(w.v)}</td><td>${(w.pct * 100).toFixed(1)}%</td><td>${fmt(w.margin)}</td><td>${chip(w.st === 'confirmed' ? 'confirmed' : w.final ? 'final count' : 'counting', w.st === 'confirmed' ? 'ok' : '')}${isRoot() && w.n && w.st !== 'confirmed' ? `<button class="btn xs" data-act="wpConfirm" data-r="${w.r}">Confirm</button>` : ''}${isRoot() ? `<button class="btn xs" data-act="wpPick" data-r="${w.r}">Change</button>` : ''}</td></tr>`).join('')}</table><div class="mut mt">Winners are carried into the general election automatically when you pick this primary in step 2.</div>` : '<div class="mt mut">Loading…</div>'), 'Tracked automatically when a primary is closed or sealed.');
   }
   const paint = () => { const el = $('#sw'); if (!el) return; const y = window.scrollY; el.innerHTML = html(); window.scrollTo(0, y); };
@@ -92,8 +116,21 @@
   on('cpSave', () => run(async () => { W.cPrev = await setup({ action: 'centresSave', ...cbody() }); W.cText = ''; W.grid = null; W.rd = null; paint(); }, 'Centres saved'));
   on('cpGrid', () => run(async () => { const r = await api('/admin/results/roster', { e: W.cE, c: W.cC }); W.grid = Object.entries(r.rows).map(([st, x]) => ({ st, ...x })).sort((a, b) => (a.st < b.st ? -1 : 1)); paint(); }));
   on('cpGridSave', () => run(async () => { W.cPrev = await setup({ action: 'centresSave', e: W.cE, c: W.cC, rows: W.grid }); paint(); }, 'Saved'));
-  on('cpReady', () => run(async () => { W.rd = await setup({ action: 'ready', e: W.cE }); paint(); }));
+  const vld = id => ($('#' + id) || {}).value || '';
+  const refreshReady = async () => { W.rd = await setup({ action: 'ready', e: W.cE }); if (W.rd.val && W.rd.val.state === 'ready') W.vr = (await setup({ action: 'draftGet', e: W.cE })).races.map(x => ({ r: x.r, pos: x.pos, n: x.cands.length })); paint(); };
+  on('cpReady', () => run(refreshReady));
   on('cpOpen', () => { if (!confirm('Open this election for results? Centres and candidates are locked from now on.')) return; run(async () => { await api('/admin/results/election', { action: 'open', e: W.cE }); W.rd = null; await load(); }, 'Election is open'); });
+  on('cpOverride', (el, ev) => { if (ev && ev.preventDefault) ev.preventDefault(); const why = prompt('Why open without the blind check? (at least 8 characters, recorded in the audit log)'); if (!why) return; run(async () => { await api('/admin/results/election', { action: 'open', e: W.cE, override: true, why }); W.rd = null; await load(); }, 'Election is open'); });
+  on('vlStart', () => { if (!($('#vl_ok') || {}).checked) return D.toast('Tick the box to confirm'); run(async () => { await setup({ action: 'valStart', e: W.cE, confirm: true }); await refreshReady(); }, 'Confirmed. Come back after the wait.'); });
+  on('vlReset', () => run(async () => { await setup({ action: 'valReset', e: W.cE }); await refreshReady(); }, 'Reset'));
+  on('vlCheck', () => run(async () => { const races = {}; (W.vr || []).forEach(x => { races[x.r] = vld('vx_' + x.r); }); try { await setup({ action: 'valCheck', e: W.cE, centres: Number(vld('vl_c')), registered: Number(vld('vl_r').replace(/[, ]/g, '')), races }); D.toast('Matches. Setup validated.'); } catch (e) { err(e); } await refreshReady(); }));
+  const kload = async () => { W.kD = await setup({ action: 'draftGet', e: W.kE }); if (!W.kD.races.some(x => x.r === W.kR)) W.kR = (W.kD.races[0] || {}).r || ''; paint(); };
+  on('kpEl', el => { W.kE = el.value; W.kD = null; W.kR = ''; paint(); run(kload); });
+  on('kpLoad', () => run(kload));
+  on('kpRace', el => { W.kR = el.value; paint(); });
+  on('kpSave', () => run(async () => { await setup({ action: 'cands', e: W.kE, r: W.kR, lines: vld('kpText') }); await kload(); W.rd = null; paint(); }, 'Candidates saved'));
+  on('prShow', () => run(async () => { W.fields = (await setup({ action: 'fields' })).fields; W.loadCfg = await setup({ action: 'loadGet' }); paint(); }));
+  on('ldSave', () => run(async () => { W.loadCfg = await setup({ action: 'loadSet', cap: Number(vld('ld_cap')), waitMin: Number(vld('ld_wait')) }); paint(); }, 'Saved'));
   const wload = async () => { W.wRows = (await setup({ action: 'winners', e: W.wE })).rows; paint(); };
   on('wpEl', el => { W.wE = el.value; W.wRows = null; paint(); run(wload); });
   on('wpCompute', () => run(async () => { W.wRows = (await setup({ action: 'winnersCompute', e: W.wE })).rows; paint(); }, 'Recalculated'));

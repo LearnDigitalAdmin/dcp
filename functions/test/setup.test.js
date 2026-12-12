@@ -53,6 +53,11 @@ test('centres: check then save, merge, grid edit, readiness, then open', async (
   await S({ action: 'centresSave', e: P, c: '168', rows: grid }); assert.equal((await ok('root', '/admin/results/roster', { e: P, c: '168' })).rows['0837-01'].reg, 333);
   await no(400, 'root', '/admin/results/setup', { action: 'centresSave', e: P, c: '168', text: 'x, Atlantis, 5' });
   const rd = await S({ action: 'ready', e: P }); assert.equal(rd.ok, true); assert.equal(rd.consts[0].registered, 700 + 455 + 333 + 250); assert.ok(rd.consts[0].emptyWards.includes('Maiella'));
+  await no(409, 'root', '/admin/results/election', { action: 'open', e: P });                                                     // wizard elections must be validated first
+  await S({ action: 'loadSet', waitMin: 0 }); await S({ action: 'valStart', e: P, confirm: true });
+  await no(409, 'root', '/admin/results/setup', { action: 'valCheck', e: P, centres: 4, registered: 1, races: {} });             // wrong blind entry refused
+  const nm = (await S({ action: 'draftGet', e: P })).races; const races = {}; for (const r of nm) races[r.r] = r.cands.map(c => c.n).reverse().join('\n');
+  await S({ action: 'valCheck', e: P, centres: 4, registered: 1738, races });
   await ok('root', '/admin/results/election', { action: 'open', e: P });
   await no(409, 'root', '/admin/results/setup', { action: 'centresSave', e: P, c: '168', text });                                // locked once open
 });

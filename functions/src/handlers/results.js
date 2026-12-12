@@ -6,6 +6,7 @@ const { E, AppError } = require('../lib/errors');
 const { requireRole } = require('../lib/auth');
 const { guard } = require('../lib/flags');
 const { enforce, hit } = require('../lib/ratelimit');
+const { govern } = require('../lib/governor');
 const { sha256 } = require('../lib/crypto');
 const { logError } = require('../lib/audit');
 const R = require('../shared/results');
@@ -17,6 +18,11 @@ const minWait = () => (process.env.RESULTS_MIN_WAIT_MS !== undefined ? +process.
 const bucket = () => admin.storage().bucket();
 
 /* ---------------- shared authorisation for any entry ---------------- */
+/* Single-stream centres need no "Set my station": the assigned agent owns stream 01 automatically (first assigned agent wins). */
+async function autoClaim(e, st, ek) {
+  const tx = await rt().ref(`res/${e}/cl/${st}/01`).transaction(cur => (cur == null || cur === ek ? ek : undefined));
+  return tx.committed ? ek : (tx.snapshot.val() || null);
+}
 async function authUnit(ctx, body) {
   const { user } = ctx; requireRole(user, ['pagent', 'tally']);
   guard(ctx.flags, { feature: 'results', mutating: true, role: user.role });
@@ -30,9 +36,10 @@ async function authUnit(ctx, body) {
     const c = rec.stn && rec.stn[u.st]; if (!c) throw E.forbidden('That polling centre is not assigned to you');
     const row = ((await S.getRoster(e, c)) || {})[u.st]; if (!row) throw E.notFound('Centre is not on the roster');
     if (!C.stationInRace(race, { w: row.w, c })) throw E.badRequest('This race is not held at this centre');
-    const owner = (await rt().ref(`res/${e}/cl/${u.st}/${u.sn}`).once('value')).val();
-    if (owner !== user.claims.ek) throw E.forbidden('Claim this stream first (Set my station)');
-    reg = null; regMax = row.reg; meta = { st: u.st, sn: u.sn, w: row.w, cn: c, name: row.n };
+    let owner = (await rt().ref(`res/${e}/cl/${u.st}/${u.sn}`).once('value')).val();
+    if (owner == null && row.ns === 1 && u.sn === '01') owner = await autoClaim(e, u.st, user.claims.ek);
+    if (owner !== user.claims.ek) throw E.forbidden(row.ns === 1 ? 'Another agent already covers this centre. Ask HQ if that is wrong.' : 'Claim this stream first (Set my station)');
+    reg = null; regMax = row.reg; if (row.ns === 1) reg = row.reg; /* one station: registered voters come from the roster, never typed */ meta = { st: u.st, sn: u.sn, w: row.w, cn: c, name: row.n };
   } else {
     if (!C.tallyAllowed(rec.scp, u)) throw E.forbidden('That scope is not assigned to you');
     if (!C.unitInRace(race, u)) throw E.badRequest('This race does not apply to that scope');
@@ -43,7 +50,8 @@ async function authUnit(ctx, body) {
 const formOf = (a, f) => {
   try {
     let reg = a.reg;
-    if (a.u.k === 's') { reg = f && f.reg; if (!R.isInt(reg) || reg < 1 || reg > a.regMax) throw new R.Bad(`Registered voters in this stream must be between 1 and ${a.regMax} (see the form)`, 'BAD_REG'); }
+    if (a.u.k === 's' && a.reg) reg = a.reg;                                              // roster-locked (single-station centre)
+    else if (a.u.k === 's') { reg = f && f.reg; if (!R.isInt(reg) || reg < 1 || reg > a.regMax) throw new R.Bad(`Registered voters in this stream must be between 1 and ${a.regMax} (see the form)`, 'BAD_REG'); }
     const nf = R.normForm(a.race, f, reg); nf.reg = reg; return nf;
   } catch (x) { if (x.bad) throw E.badRequest(x.message, { code: x.code }); throw x; } };
 const formHash = (a, nf) => C.sha(C.canon({ e: a.e, r: a.r, uk: a.uk, f: { cast: nf.cast, rej: nf.rej, votes: nf.votes }, reg: nf.reg }));
@@ -60,9 +68,10 @@ async function home(ctx) {
     const unitRows = [], centres = [];
     if (user.role === 'pagent') for (const [st, c] of Object.entries(rec.stn || {})) {
       const row = ((await S.getRoster(e, c)) || {})[st]; if (!row) continue;
-      const cl = (await rt().ref(`res/${e}/cl/${st}`).once('value')).val() || {};
-      centres.push({ st, name: row.n, ns: row.ns || null, claimed: Object.entries(cl).map(([sn, o]) => ({ sn, mine: o === user.claims.ek })) });
-      for (const [sn, o] of Object.entries(cl)) if (o === user.claims.ek) unitRows.push({ u: { k: 's', st, sn }, label: `${row.n} · stream ${sn}`, w: row.w, c, reg: row.reg });
+      let cl = (await rt().ref(`res/${e}/cl/${st}`).once('value')).val() || {};
+      if (row.ns === 1 && m.st === 'open' && cl['01'] == null) { const o = await autoClaim(e, st, user.claims.ek); if (o) cl = { ...cl, '01': o }; }
+      centres.push({ st, name: row.n, ns: row.ns || null, one: row.ns === 1, claimed: Object.entries(cl).map(([sn, o]) => ({ sn, mine: o === user.claims.ek })) });
+      for (const [sn, o] of Object.entries(cl)) if (o === user.claims.ek) unitRows.push({ u: { k: 's', st, sn }, label: row.ns === 1 ? row.n : `${row.n} · stream ${sn}`, w: row.w, c, reg: row.reg, lock: row.ns === 1 });
     }
     else for (const sc of rec.scp || []) {
       const [lv, cd] = sc.split(':'), cds = lv === 'c' ? [['c', cd], ...C.CONST_WARDS[cd].map(w => ['w', w])] : [[lv, cd]];
@@ -72,7 +81,7 @@ async function home(ctx) {
       const uk = C.unitKey(ur.u), st = (await rt().ref(`res/${e}/u/${uk}`).once('value')).val() || {};
       const races = Object.entries(el.races).filter(([, rc]) => (ur.u.k === 's' ? C.stationInRace(rc, { w: ur.w, c: ur.c }) : C.unitInRace(rc, ur.u)))
         .map(([r, rc]) => ({ r, pos: rc.pos, lv: rc.lv, cd: rc.cd, cands: rc.cands, s: st[r] || 0 }));
-      units.push({ u: ur.u, label: ur.label, reg: ur.reg, races });
+      units.push({ u: ur.u, label: ur.label, reg: ur.reg, lock: !!ur.lock, races });
     }
     out.push({ e, ty: el.type, name: el.name, st: m.st, rq: !!el.requirePhoto, units, centres });
   }
@@ -113,7 +122,7 @@ async function photo(ctx, body) {
 
 /* ---------------- step 1: first entry -> server-signed token (stateless; nothing stored) ---------------- */
 async function stage(ctx, body) {
-  const a = await authUnit(ctx, body); await enforce(`rs:${ctx.user.uid}`, 40, 60);
+  await govern(); const a = await authUnit(ctx, body); await enforce(`rs:${ctx.user.uid}`, 40, 60);
   const nf = formOf(a, body.f);
   const tok = C.signStep(KEY(), { u: ctx.user.uid, e: a.e, r: a.r, uk: a.uk, h: formHash(a, nf), iat: Date.now() });
   return { tok, flags: nf.flags, valid: nf.valid, minWaitMs: minWait() };
@@ -121,7 +130,7 @@ async function stage(ctx, body) {
 
 /* ---------------- step 2: blind re-entry must equal step 1; then ONE transaction seals it forever ---------------- */
 async function confirm(ctx, body) {
-  const a = await authUnit(ctx, body); await enforce(`rc:${ctx.user.uid}`, 20, 60);
+  await govern(); const a = await authUnit(ctx, body); await enforce(`rc:${ctx.user.uid}`, 20, 60);
   const key = KEY(), st = C.readStep(key, body.tok);
   if (!st || st.u !== ctx.user.uid || st.e !== a.e || st.r !== a.r || st.uk !== a.uk) throw E.badRequest('Start again: enter the numbers first');
   const age = Date.now() - st.iat; if (age > TOKEN_TTL_MS) throw E.badRequest('Entry expired: start again'); if (age < minWait()) throw E.badRequest('Re-enter the numbers from the form, do not copy them');

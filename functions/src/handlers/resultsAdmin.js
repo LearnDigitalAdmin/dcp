@@ -88,6 +88,11 @@ async function election(ctx, body) {
   const el = await S.getElection(e, { fresh: true });
   if (act === 'open') {
     if (el.state !== 'draft') throw E.conflict('Already opened');
+    if (el.wiz && !(await require('../lib/setupval').passed(e))) {
+      const why = String(body.why || '').trim();
+      if (body.override !== true || why.length < 8) throw E.conflict('Validate the setup first (confirm, wait, then re-enter the numbers blind). Root can override with a written reason.');
+      await audit(ctx, 'results.setup.override', e, { why: why.slice(0, 200) });
+    }
     await openCore(e, el);
   } else if (act === 'close' || act === 'seal') {
     await advance(e, act, user.uid, body.why);
