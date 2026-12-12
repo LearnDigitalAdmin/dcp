@@ -1,0 +1,566 @@
+diff --git a/functions/src/handlers/demo.js b/functions/src/handlers/demo.js
+index acf7f2d..fcc87be 100644
+--- a/functions/src/handlers/demo.js
++++ b/functions/src/handlers/demo.js
+@@ -191,7 +191,7 @@ async function finish(ctx, body) {
+ async function wipeWhere(col, field, val) { for (;;) { const s = await fs().collection(col).where(field, '==', val).limit(400).get(); if (!s.docs.length) return; const b = fs().batch(); s.docs.forEach(d => b.delete(d.ref)); await b.commit(); if (s.docs.length < 400) return; } }
+ async function wipe(e) {
+   const el = await demoOnly(e);
+-  await wipeWhere('ledger', 'e', e); await wipeWhere('slots', 'e', e);
++  await wipeWhere('ledger', 'e', e); await wipeWhere('slots', 'e', e); await wipeWhere('winners', 'e', e);
+   for (const c of el.consts) await fs().collection('rosters').doc(`${e}_${c}`).delete();
+   await fs().collection('chain').doc(e).delete(); await fs().collection('elections').doc(e).delete();
+   await rt().ref().update({ [`res/${e}`]: null, [`public/res/el/${e}`]: null, [`adm/demo/${e}`]: null });
+diff --git a/functions/src/handlers/resultsAdmin.js b/functions/src/handlers/resultsAdmin.js
+index 21ce840..e52a77b 100644
+--- a/functions/src/handlers/resultsAdmin.js
++++ b/functions/src/handlers/resultsAdmin.js
+@@ -51,6 +51,10 @@ async function openCore(e, el) {
+ }
+ /** close (open -> closed) or seal (closed -> sealed): one chained control entry. Shared with the demo engine. */
+ async function advance(e, act, uid, why) {
++  await advanceCore(e, act, uid, why);
++  try { if ((await S.getElection(e, { fresh: true })).type === 'primary') await require('../lib/winners').compute(e); } catch (x) { /* winners are recomputable; never block close/seal */ }
++}
++async function advanceCore(e, act, uid, why) {
+   const ref = fs().collection('elections').doc(e), chainRef = fs().collection('chain').doc(e), key = KEY();
+     const want = act === 'close' ? 'closed' : 'sealed', from = act === 'close' ? 'open' : 'closed';
+     const en = await fs().runTransaction(async tx => {
+diff --git a/functions/src/handlers/setup.js b/functions/src/handlers/setup.js
+new file mode 100644
+index 0000000..2117790
+--- /dev/null
++++ b/functions/src/handlers/setup.js
+@@ -0,0 +1,142 @@
++'use strict';
++/* Simple election setup: the UI sends plain choices (type, places, positions, names, a pasted table); this file does all the
++ * coding: race ids, levels, codes, candidate ids, party marking, centre ids, ward matching, primary winners carried into the general. */
++const admin = require('firebase-admin');
++const { E } = require('../lib/errors');
++const { requireRole } = require('../lib/auth');
++const { guard } = require('../lib/flags');
++const { audit } = require('../lib/audit');
++const C = require('../lib/results');
++const S = require('../lib/rstore');
++const W = require('../lib/winners');
++const A = require('./resultsAdmin');
++const geo = require('../shared/geo-nakuru');
++const { fs } = S;
++
++/* display order = importance order on the big screen */
++const POS = { pres: { label: 'President', lv: 'n', rank: 1 }, gov: { label: 'Governor', lv: 'k', rank: 2 }, sen: { label: 'Senator', lv: 'k', rank: 3 }, wr: { label: 'Woman Representative', lv: 'k', rank: 4 }, mp: { label: 'Member of National Assembly (MP)', lv: 'c', rank: 5 }, mca: { label: 'Member of County Assembly (MCA)', lv: 'w', rank: 6 } };
++const CN = {}, KN = {}, CK = {}, WN = {}; for (const [kc, kn, cons] of geo.counties) { KN[kc] = kn; for (const [cc, cn, ws] of cons) { CN[cc] = cn; CK[cc] = kc; for (const w of ws) WN[w[0]] = w[1]; } }
++const clean = (s, n) => String(s == null ? '' : s).replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, n);
++const rootOnly = ctx => { requireRole(ctx.user, ['root']); guard(ctx.flags, { feature: null, mutating: true, role: 'root' }); };
++const raceKey = (k, cd) => (k === 'pres' ? 'pres' : k + cd);
++const placeName = (k, cd) => (k === 'mp' ? CN[cd] : k === 'mca' ? WN[cd] : k === 'pres' ? 'Kenya' : KN[cd]);
++
++function catalog() {
++  return { positions: Object.entries(POS).map(([k, p]) => ({ k, label: p.label, lv: p.lv })),
++    consts: Object.keys(CN).map(c => ({ c, n: CN[c], k: CK[c], kn: KN[CK[c]], wards: C.CONST_WARDS[c].map(w => ({ w, n: WN[w] })) })), };
++}
++/* "1. Jane Wanjiku, DCP" -> { n, p }  (party after the last comma, optional) */
++function parseNames(text, ownParty, general) {
++  const out = [];
++  for (let line of String(text || '').split(/\r?\n/)) {
++    line = line.replace(/^\s*(?:[-*•]|\d+[.)])\s*/, '').trim(); if (!line) continue;
++    let n = line, p = '';
++    if (general && line.includes(',')) { const i = line.lastIndexOf(','); n = line.slice(0, i).trim(); p = line.slice(i + 1).trim(); }
++    out.push({ n: clean(n, 60), p: clean(p, 20), o: general ? (!p || p.toLowerCase() === ownParty.toLowerCase()) : true });
++  }
++  return out;
++}
++/** Build the races object the engine wants from plain choices. Returns { races, warnings, filled }. */
++async function buildRaces(type, party, body) {
++  const general = type === 'general', want = Array.isArray(body.races) ? body.races : [], races = {}, warnings = [], filled = [];
++  const winners = {}; if (general && body.fromPrimary) for (const w of await W.list(String(body.fromPrimary))) if (w.n) winners[w.r] = w;
++  for (const x of want) {
++    const k = String(x.k || ''), cd = k === 'pres' ? 'KE' : String(x.cd || ''), p = POS[k]; if (!p) throw E.badRequest('Unknown position');
++    const okCd = k === 'mp' ? CN[cd] : k === 'mca' ? WN[cd] : k === 'pres' ? true : KN[cd]; if (!okCd) throw E.badRequest(`Unknown place for ${p.label}`);
++    const id = raceKey(k, cd), cands = parseNames(x.lines, party, general), w = winners[id];
++    if (w && !cands.some(c => c.n.toLowerCase() === w.n.toLowerCase())) { cands.unshift({ n: w.n, p: party, o: true }); filled.push({ r: id, n: w.n }); }
++    if (general) for (const c of cands) if (c.o) c.p = party;
++    if (!cands.length) { warnings.push(`${p.label}, ${placeName(k, cd)}: no candidates yet`); continue; }
++    if (general && !cands.some(c => c.o)) { warnings.push(`${p.label}, ${placeName(k, cd)}: no ${party} candidate (no primary winner found)`); continue; }
++    races[id] = { pos: k === 'pres' ? 'President' : `${p.label.replace(/ \(.*/, '')}, ${placeName(k, cd)}`, lv: p.lv, cd, cands };
++  }
++  return { races: Object.keys(races).length ? A.cleanRaces(type, party, races) : {}, warnings, filled };
++}
++const newId = type => `${type[0]}${String(new Date().getFullYear()).slice(2)}${Math.floor(Math.random() * 46656).toString(36).padStart(3, '0')}`;
++
++async function draft(ctx, body, save) {
++  const type = body.type === 'general' ? 'general' : 'primary', party = clean(body.party, 20) || 'DCP', opts = body.opts || {};
++  const consts = [...new Set((Array.isArray(body.consts) ? body.consts : []).map(String))]; if (!consts.length || consts.some(c => !CN[c])) throw E.badRequest('Tick at least one constituency');
++  const { races, warnings, filled } = await buildRaces(type, party, body), nCands = Object.values(races).reduce((a, r) => a + r.cands.length, 0);
++  const name = clean(body.name, 80) || `${party} ${type === 'primary' ? 'Primaries' : 'General Election'} ${new Date().getFullYear() + (new Date().getMonth() > 8 ? 1 : 0)}`;
++  const summary = { name, type, races: Object.keys(races).length, candidates: nCands, consts: consts.length, warnings, filled };
++  if (!save) return { ok: true, dry: true, ...summary };
++  rootOnly(ctx); if (!summary.races) throw E.badRequest('Add at least one race with candidates'); if (warnings.length && body.force !== true) throw E.badRequest('Fix the warnings first or press "Create anyway"');
++  const doc = { type, name, party, requirePhoto: opts.photo !== false, consts, races, opts: { ns: Math.min(40, Math.max(1, Math.round(Number(opts.ns) || 1))) }, from: body.fromPrimary ? String(body.fromPrimary) : null, state: 'draft' };
++  let e = String(body.e || '');
++  if (e) { const cur = await S.getElection(e, { fresh: true }); if (cur.state !== 'draft') throw E.conflict('Only a draft election can be changed'); if (cur.type !== type) throw E.conflict('Type cannot change'); await fs().collection('elections').doc(e).update({ ...doc, id: e }); }
++  else for (let i = 0; i < 8 && !e; i++) { const id = newId(type); try { await fs().collection('elections').doc(id).create({ ...doc, id, by: ctx.user.uid, at: admin.firestore.FieldValue.serverTimestamp() }); e = id; } catch (x) { if (i === 7) throw E.conflict('Could not pick an id, try again'); } }
++  S.bust('el:' + e); await audit(ctx, 'results.setup.draft', e, { type, races: summary.races }); return { ok: true, e, ...summary };
++}
++
++/* ---------- centres: paste / upload / grid -> roster ---------- */
++const norm = s => String(s || '').toLowerCase().replace(/\bward\b/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
++function splitLine(l, d) { if (d === '\t') return l.split('\t').map(s => s.trim()); const out = []; let cur = '', q = false; for (const ch of l) { if (ch === '"') q = !q; else if (ch === d && !q) { out.push(cur.trim()); cur = ''; } else cur += ch; } out.push(cur.trim()); return out; }
++const toInt = s => { const t = String(s).replace(/[\s,'’]/g, ''); return /^\d+$/.test(t) ? Number(t) : NaN; };
++/** text or rows -> clean roster rows for one constituency. Order of columns does not matter: ward = the cell that matches a ward, numbers = registered (then streams), the rest = name. */
++function parseCentres(c, input, existing, defNs) {
++  const wards = C.CONST_WARDS[c], byKey = {}; for (const w of wards) { byKey[w] = w; byKey[norm(WN[w])] = w; }
++  const errors = [], raw = [];
++  if (Array.isArray(input.rows)) input.rows.forEach((r, i) => raw.push({ i: i + 1, st: String(r.st || ''), n: String(r.n || ''), w: String(r.w || ''), reg: toInt(r.reg), ns: r.ns == null || r.ns === '' ? NaN : toInt(r.ns) }));
++  else {
++    const lines = String(input.text || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean), d = lines.some(l => l.includes('\t')) ? '\t' : lines.some(l => l.includes(';') && !l.includes(',')) ? ';' : ',';
++    lines.forEach((l, i) => {
++      const cells = splitLine(l, d).filter(x => x !== ''); if (i === 0 && /name|centre|center|ward|registered|voters/i.test(l) && !cells.some(x => /^\d[\d,]*$/.test(x))) return;
++      let w = '', nums = [], name = [];
++      for (const cell of cells) { const k = byKey[cell] || byKey[norm(cell)]; if (k && !w) w = k; else if (!isNaN(toInt(cell))) nums.push(toInt(cell)); else name.push(cell); }
++      raw.push({ i: i + 1, st: '', n: name.join(' '), w, reg: nums[0], ns: nums[1] != null && nums[1] <= 40 ? nums[1] : NaN });
++    });
++  }
++  if (!raw.length) errors.push({ line: 0, msg: 'Nothing to read. Paste one centre per line: name, ward, registered voters.' });
++  if (raw.length > 800) errors.push({ line: 0, msg: 'Max 800 centres at a time. Upload ward by ward.' });
++  const cur = existing || {}, used = new Set(Object.keys(cur)), seq = {}, byName = {};
++  for (const [st, r] of Object.entries(cur)) { byName[`${r.w}|${norm(r.n)}`] = st; const m = /-(\d+)$/.exec(st); if (m) seq[r.w] = Math.max(seq[r.w] || 0, +m[1]); }
++  const rows = {}, seen = new Set();
++  for (const x of raw) {
++    const where = `line ${x.i}`; let w = x.w;
++    if (!w) { errors.push({ line: x.i, msg: `${where}: ward not recognised. Use a ward of ${CN[c]}: ${wards.map(k => WN[k]).join(', ')}` }); continue; }
++    if (!x.n || x.n.length < 2) { errors.push({ line: x.i, msg: `${where}: centre name missing` }); continue; }
++    if (!Number.isInteger(x.reg) || x.reg < 1 || x.reg > 100000) { errors.push({ line: x.i, msg: `${where} (${x.n}): registered voters must be a number from 1 to 100,000` }); continue; }
++    const key = `${w}|${norm(x.n)}`; if (seen.has(key)) { errors.push({ line: x.i, msg: `${where}: ${x.n} appears twice in ${WN[w]}` }); continue; } seen.add(key);
++    let st = x.st && C.ID.st.test(x.st) ? x.st : byName[key];
++    if (!st) { let n = seq[w] || 0; do { n++; st = `${w}-${String(n).padStart(2, '0')}`; } while (used.has(st) || rows[st]); seq[w] = n; }
++    used.add(st); rows[st] = { n: clean(x.n, 70), w, reg: x.reg, ns: Number.isInteger(x.ns) && x.ns >= 1 ? x.ns : (cur[st] && cur[st].ns) || defNs };
++  }
++  const sum = {}; for (const r of Object.values(rows)) { const s = sum[r.w] || (sum[r.w] = { n: 0, reg: 0 }); s.n++; s.reg += r.reg; }
++  return { rows, errors, wards: sum, centres: Object.keys(rows).length, registered: Object.values(rows).reduce((a, r) => a + r.reg, 0) };
++}
++async function centres(ctx, body, save) {
++  const e = String(body.e || ''), c = String(body.c || ''), el = await S.getElection(e, { fresh: true }); if (!CN[c] || !el.consts.includes(c)) throw E.badRequest('That constituency is not part of this election');
++  const merge = body.mode === 'merge', cur = merge || Array.isArray(body.rows) ? (await S.getRoster(e, c)) || {} : {}, p = parseCentres(c, body, Array.isArray(body.rows) ? {} : cur, (el.opts && el.opts.ns) || 1);
++  const rows = merge && !Array.isArray(body.rows) ? { ...cur, ...p.rows } : p.rows;
++  if (Array.isArray(body.rows)) { /* grid: ids come from the rows themselves; centres not sent are dropped */ }
++  const wardTotals = {}; for (const r of Object.values(rows)) { const s = wardTotals[r.w] || (wardTotals[r.w] = { n: 0, reg: 0 }); s.n++; s.reg += r.reg; }
++  const res = { ok: !p.errors.length, errors: p.errors, wards: wardTotals, centres: Object.keys(rows).length, registered: Object.values(rows).reduce((a, r) => a + r.reg, 0), added: p.centres };
++  if (!save) return { ...res, dry: true, preview: Object.entries(rows).slice(0, 400).map(([st, r]) => ({ st, ...r })) };
++  requireRole(ctx.user, ['root', 'special']); if (p.errors.length) throw E.badRequest(p.errors[0].msg);
++  await A.roster(ctx, { action: 'set', e, c, rows: Object.entries(rows).map(([st, r]) => ({ st, n: r.n, w: r.w, reg: r.reg, ns: r.ns })) });
++  return res;
++}
++/** one screen to answer "can I open this election?" */
++async function ready(e) {
++  const el = await S.getElection(e, { fresh: true }), out = { e, name: el.name, state: el.state, consts: [], ok: true };
++  for (const c of el.consts) { const ro = (await S.getRoster(e, c)) || {}, n = Object.keys(ro).length, reg = Object.values(ro).reduce((a, r) => a + r.reg, 0), wards = C.CONST_WARDS[c].filter(w => !Object.values(ro).some(r => r.w === w)).map(w => WN[w]); out.consts.push({ c, n: CN[c], centres: n, registered: reg, emptyWards: wards }); if (!n) out.ok = false; }
++  out.races = Object.keys(el.races).length; return out;
++}
++
++async function setup(ctx, body) {
++  requireRole(ctx.user, ['root', 'special']);
++  switch (String(body.action || 'meta')) {
++    case 'meta': { const s = await fs().collection('elections').orderBy('at', 'desc').limit(20).get(); return { ...catalog(), elections: s.docs.map(d => { const x = d.data(); return { e: x.id, name: x.name, type: x.type, state: x.state, consts: x.consts, demo: !!x.demo }; }).filter(x => !x.demo) }; }
++    case 'check': return draft(ctx, body, false);
++    case 'save': return draft(ctx, body, true);
++    case 'centresCheck': return centres(ctx, body, false);
++    case 'centresSave': return centres(ctx, body, true);
++    case 'ready': return ready(String(body.e || ''));
++    case 'winners': return { rows: await W.list(String(body.e || '')) };
++    case 'winnersCompute': rootOnly(ctx); return { rows: await W.compute(String(body.e || '')) };
++    case 'winnerSet': rootOnly(ctx); await audit(ctx, 'results.winner', `${body.e}/${body.r}`, { cid: body.cid || 'confirm' }); return W.set(String(body.e || ''), String(body.r || ''), body.cid ? String(body.cid) : null);
++    default: throw E.badRequest('Unknown action');
++  }
++}
++module.exports = { setup, parseCentres, parseNames, buildRaces, POS };
+diff --git a/functions/src/lib/winners.js b/functions/src/lib/winners.js
+new file mode 100644
+index 0000000..54a25a1
+--- /dev/null
++++ b/functions/src/lib/winners.js
+@@ -0,0 +1,36 @@
++'use strict';
++/* Primary winners. When a primary closes or seals, the top aspirant of every race is recorded in Firestore
++ * `winners/{primary}_{race}` so the general-election setup can pull them in as our candidates (never re-typed, never re-added).
++ * A winner is "auto" until root confirms or overrides it (e.g. after a dispute); confirmed rows are never overwritten by a recompute. */
++const admin = require('firebase-admin');
++const { E } = require('./errors');
++const S = require('./rstore');
++const { fs, rt } = S;
++
++const docId = (e, r) => `${e}_${r}`;
++const shape = d => ({ e: d.e, r: d.r, pos: d.pos, lv: d.lv, cd: d.cd, n: d.n || null, cid: d.cid || null, v: d.v || 0, valid: d.valid || 0, pct: d.pct || 0, margin: d.margin || 0, tie: !!d.tie, final: !!d.final, st: d.st });
++
++/** Read each race's top-level roll-up from RTDB and store its winner. Safe to run again. */
++async function compute(e) {
++  const el = await S.getElection(e, { fresh: true }); if (el.type !== 'primary') throw E.badRequest('Winners are tracked for primaries');
++  const out = [];
++  for (const [r, race] of Object.entries(el.races)) {
++    const [node, N] = await Promise.all([rt().ref(`res/${e}/d/${r}/${race.lv}/${race.cd}`).once('value'), rt().ref(`res/${e}/N/${race.lv}/${race.cd}`).once('value')]).then(a => a.map(x => x.val() || {}));
++    const v = node.v || {}, ranked = race.cands.map(c => ({ c, x: v[c.id] || 0 })).sort((a, b) => b.x - a.x), top = ranked[0], second = ranked[1] ? ranked[1].x : 0, valid = node.valid || 0;
++    const tie = !top || top.x === 0 || top.x === second, ref = fs().collection('winners').doc(docId(e, r)), cur = await ref.get();
++    if (cur.exists && cur.data().st === 'confirmed') { out.push(shape(cur.data())); continue; }
++    const doc = { e, r, pos: race.pos, lv: race.lv, cd: race.cd, party: el.party, n: tie ? null : top.c.n, cid: tie ? null : top.c.id, v: top ? top.x : 0, valid, pct: valid ? Math.round(top.x / valid * 1e4) / 1e4 : 0, margin: top ? top.x - second : 0, tie, final: !!(N.n && node.n >= N.n), st: 'auto', at: admin.firestore.FieldValue.serverTimestamp() };
++    await ref.set(doc); out.push(shape(doc));
++  }
++  return out;
++}
++async function list(e) { const s = await fs().collection('winners').where('e', '==', e).get(); return s.docs.map(d => shape(d.data())).sort((a, b) => (a.r < b.r ? -1 : 1)); }
++/** root confirms the recorded winner (cid omitted) or names a different one (cid given); either way the row is locked as confirmed. */
++async function set(e, r, cid) {
++  const el = await S.getElection(e, { fresh: true }), race = el.races[r]; if (!race) throw E.notFound('No such race');
++  const ref = fs().collection('winners').doc(docId(e, r)), cur = await ref.get(), base = cur.exists ? cur.data() : { e, r, pos: race.pos, lv: race.lv, cd: race.cd, party: el.party, v: 0, valid: 0, pct: 0, margin: 0, tie: false, final: false };
++  const pick = cid ? race.cands.find(c => c.id === cid) : race.cands.find(c => c.id === base.cid); if (!pick) throw E.badRequest('Pick the winner');
++  await ref.set({ ...base, n: pick.n, cid: pick.id, tie: false, st: 'confirmed', at: admin.firestore.FieldValue.serverTimestamp() }); return { ok: true };
++}
++async function clear(e, r) { await fs().collection('winners').doc(docId(e, r)).delete(); return { ok: true }; }
++module.exports = { compute, list, set, clear };
+diff --git a/functions/src/router.js b/functions/src/router.js
+index 5d9845c..f27e53c 100644
+--- a/functions/src/router.js
++++ b/functions/src/router.js
+@@ -21,6 +21,7 @@ const res = require('./handlers/results');
+ const resA = require('./handlers/resultsAdmin');
+ const demoH = require('./handlers/demo');
+ const scr = require('./handlers/screen');
++const setupH = require('./handlers/setup');
+ 
+ // auth: 'none' | 'user' (any signed-in) ; roles are enforced inside handlers; strict = check token revocation
+ const ROUTES = {
+@@ -87,6 +88,7 @@ const ROUTES = {
+   'POST /results/confirm': { h: res.confirm, auth: 'user', strict: true },
+   'POST /admin/results/form': { h: res.form, auth: 'user', strict: true },
+   'POST /admin/results/election': { h: resA.election, auth: 'user', strict: true },
++  'POST /admin/results/setup': { h: setupH.setup, auth: 'user', strict: true },
+   'POST /admin/results/roster': { h: resA.roster, auth: 'user', strict: true },
+   'POST /admin/results/assign': { h: resA.assign, auth: 'user', strict: true },
+   'POST /root/results/ctl': { h: resA.ctl, auth: 'user', strict: true },
+diff --git a/functions/src/shared/results.js b/functions/src/shared/results.js
+index 440de6d..1fedee3 100644
+--- a/functions/src/shared/results.js
++++ b/functions/src/shared/results.js
+@@ -31,11 +31,23 @@
+   const q = (a, b) => (b > 0 ? Math.round(a * 10000) / (b * 10000) : null);
+   const r4 = x => (x == null ? null : Math.round(x * 10000) / 10000);
+   /** node: roll-up {n,reg,cast,rej,valid,v}; N: {n,reg} totals for the scope (all stations). Fractions, 4 dp. */
++  /* Mathematically decided? The leader cannot be caught if their votes beat the runner-up plus EVERY vote that could still arrive:
++   * all registered voters at stations not yet reporting. Example: a ward with 100 registered voters and one candidate on 51 is
++   * decided, because the other candidates can reach at most 49. When every station has reported (n >= N) the leader simply wins
++   * (a tie has no winner). Unknown registered totals never produce an early call. */
++  function decide(node, N, cands) {
++    const v = (node && node.v) || {}, reg = (node && node.reg) || 0, regAll = (N && N.reg) || 0, nn = (node && node.n) || 0, NN = (N && N.n) || 0;
++    let top = -1, v1 = 0, v2 = 0;
++    cands.forEach((c, i) => { const x = v[c.id] || 0; if (x > v1) { v2 = v1; v1 = x; top = i; } else if (x > v2) v2 = x; });
++    const complete = NN > 0 && nn >= NN, left = complete ? 0 : (regAll > 0 ? Math.max(0, regAll - reg) : Infinity);
++    const win = top >= 0 && v1 > 0 && v1 > v2 + left;
++    return { win: win ? cands[top].id : null, final: win && complete, lead: v1 - v2, left: Number.isFinite(left) ? left : null };
++  }
+   function stats(node, N, cands) {
+     node = node || {}; N = N || {};
+     const reg = node.reg || 0, cast = node.cast || 0, valid = node.valid || 0, regAll = N.reg || 0, v = node.v || {};
+     return {
+-      n: node.n || 0, N: N.n || 0, reg, regAll, cast, rej: node.rej || 0, valid, turnout: r4(q(cast, reg)), turnoutAll: r4(q(cast, regAll)),
++      n: node.n || 0, N: N.n || 0, reg, regAll, cast, rej: node.rej || 0, valid, turnout: r4(q(cast, reg)), turnoutAll: r4(q(cast, regAll)), ...decide(node, N, cands),
+       cands: cands.map(c => { const x = v[c.id] || 0; return { id: c.id, v: x, ofCast: r4(q(x, cast)), ofValid: r4(q(x, valid)), ofReg: r4(q(x, reg)), ofRegAll: r4(q(x, regAll)) }; })
+     };
+   }
+diff --git a/functions/test/setup.test.js b/functions/test/setup.test.js
+new file mode 100644
+index 0000000..1fdb902
+--- /dev/null
++++ b/functions/test/setup.test.js
+@@ -0,0 +1,85 @@
++'use strict';
++/* Simple setup (no JSON, no codes), centre import, primary winners carried into the general, and the "mathematically decided" rule. */
++const fake = require('./support/fake-firebase');
++process.env.ID_PEPPER = 'test-pepper'; process.env.DATA_KEYS = JSON.stringify({ current: 'k1', keys: { k1: Buffer.alloc(32, 7).toString('base64') } });
++const test = require('node:test'), assert = require('node:assert/strict');
++const { handle } = require('../src/router');
++const Setup = require('../src/handlers/setup');
++const R = require('../src/shared/results');
++console.log = () => { }; console.warn = () => { }; console.error = () => { };
++async function call(token, path, body) {
++  const out = { status: 0, body: null }, res = { set() { return res; }, status(s) { out.status = s; return res; }, send(b) { out.body = typeof b === 'string' ? JSON.parse(b) : b; return res; }, end() { return res; } };
++  await handle({ method: 'POST', path: '/api' + path, query: {}, headers: token ? { authorization: 'Bearer ' + token } : {}, body, ip: '1.1.1.1' }, res); return out;
++}
++const ok = async (t, p, b) => { const r = await call(t, p, b); assert.equal(r.status, 200, `${p} ${JSON.stringify(b).slice(0, 120)} -> ${r.status} ${JSON.stringify(r.body)}`); return r.body; };
++const no = async (s, t, p, b) => { const r = await call(t, p, b); assert.equal(r.status, s, `${p} -> ${r.status} ${JSON.stringify(r.body)}`); return r.body; };
++const S = (b) => ok('root', '/admin/results/setup', b);
++test.before(() => { fake.user('root', 'r1', 'root@x.org', 'root'); fake.user('special', 's1', 'sp@x.org', 'special'); fake.user('member', 'm1', 'm@x.org'); });
++
++test('centre paste: any column order, ward by name or code, thousands separators, auto ids, clear line errors', () => {
++  const txt = 'Name,Ward,Registered\nNaivasha Primary,Biashara,"1,204"\nHells Gate Social Hall\tHells Gate\t655\nLake View Dispensary, Lake View ward, 410, 2\nBad Row, 12\nWho Knows,Atlantis,100';
++  const p = Setup.parseCentres('168', { text: txt.replace('Hells Gate Social Hall\tHells Gate\t655', 'Hells Gate Social Hall,Hells Gate,655') }, {}, 1);
++  assert.equal(p.centres, 3); assert.equal(p.registered, 1204 + 655 + 410); assert.ok(p.rows['0836-01'] && p.rows['0837-01'] && p.rows['0838-01']);
++  assert.equal(p.rows['0838-01'].ns, 2); assert.equal(p.rows['0836-01'].ns, 1);
++  assert.equal(p.errors.length, 2); assert.match(p.errors[1].msg, /ward not recognised/);
++  const tab = Setup.parseCentres('168', { text: 'A School\tBiashara\t300\nB School\tBiashara\t200' }, {}, 1); assert.deepEqual(Object.keys(tab.rows), ['0836-01', '0836-02']);
++  const merge = Setup.parseCentres('168', { text: 'A School,Biashara,350\nC School,Biashara,100' }, tab.rows, 1);
++  assert.equal(merge.rows['0836-01'].reg, 350); assert.ok(merge.rows['0836-03'], 'new centre continues the numbering'); assert.equal(Setup.parseCentres('168', { text: 'A School,Biashara,300\nA School,Biashara,200' }, {}, 1).errors.length, 1);
++});
++
++let P, G;
++test('wizard: plain choices become a draft primary (no JSON); special can check but only root can save', async () => {
++  const meta = await S({ action: 'meta' }); assert.ok(meta.consts.find(c => c.c === '168').wards.length === 8); assert.equal(meta.positions[0].k, 'pres');
++  const body = { type: 'primary', consts: ['168'], opts: { photo: false, ns: 1 }, races: [{ k: 'mp', cd: '168', lines: '1. Jane Wanjiku\n- John Kamau\nMary Njeri' }, { k: 'mca', cd: '0836', lines: 'Peter One\nPaul Two' }, { k: 'gov', cd: '032', lines: 'Gov One\nGov Two' }] };
++  const dry = await ok('special', '/admin/results/setup', { action: 'check', ...body }); assert.equal(dry.races, 3); assert.equal(dry.candidates, 7); assert.match(dry.name, /DCP Primaries/);
++  await no(403, 'special', '/admin/results/setup', { action: 'save', ...body }); await no(403, 'member', '/admin/results/setup', { action: 'meta' }); await no(401, null, '/admin/results/setup', { action: 'meta' });
++  const s = await S({ action: 'save', ...body }); P = s.e; assert.match(P, /^p\d\d[a-z0-9]{3}$/);
++  const el = (await ok('root', '/admin/results/election', { action: 'get', e: P })).election;
++  assert.deepEqual(Object.keys(el.races).sort(), ['gov032', 'mca0836', 'mp168']); assert.equal(el.races.mp168.lv, 'c'); assert.equal(el.races.gov032.lv, 'k'); assert.equal(el.races.mp168.cands[0].n, 'Jane Wanjiku'); assert.ok(el.races.mp168.cands.every(c => c.o && c.p === 'DCP')); assert.equal(el.requirePhoto, false);
++  await no(400, 'root', '/admin/results/setup', { action: 'check', type: 'primary', consts: [], races: [] });
++  await no(400, 'root', '/admin/results/setup', { action: 'check', type: 'primary', consts: ['168'], races: [{ k: 'mp', cd: '999', lines: 'A B' }] });
++});
++
++test('centres: check then save, merge, grid edit, readiness, then open', async () => {
++  const text = 'Naivasha Primary, Biashara, 612\nBiashara Hall, Biashara, 455\nHells Gate School, Hells Gate, 300';
++  const c = await S({ action: 'centresCheck', e: P, c: '168', text }); assert.equal(c.ok, true); assert.equal(c.registered, 1367); assert.equal(c.wards['0836'].n, 2);
++  assert.equal((await ok('root', '/admin/results/roster', { e: P, c: '168' })).rows['0836-01'], undefined, 'check saved nothing');
++  assert.equal((await ok('root', '/admin/results/setup', { action: 'ready', e: P })).ok, false);
++  await S({ action: 'centresSave', e: P, c: '168', text });
++  const ro = (await ok('root', '/admin/results/roster', { e: P, c: '168' })).rows; assert.equal(Object.keys(ro).length, 3); assert.ok(Object.values(ro).every(r => r.ns === 1));
++  const m = await S({ action: 'centresSave', e: P, c: '168', mode: 'merge', text: 'Naivasha Primary, Biashara, 700\nOlkaria Dispensary, Olkaria, 250' }); assert.equal(m.centres, 4);
++  const ro2 = (await ok('root', '/admin/results/roster', { e: P, c: '168' })).rows; assert.equal(ro2['0836-01'].reg, 700); assert.equal(ro2['0836-02'].reg, 455);
++  const grid = Object.entries(ro2).map(([st, r]) => ({ st, ...r })); grid.find(r => r.st === '0837-01').reg = 333;
++  await S({ action: 'centresSave', e: P, c: '168', rows: grid }); assert.equal((await ok('root', '/admin/results/roster', { e: P, c: '168' })).rows['0837-01'].reg, 333);
++  await no(400, 'root', '/admin/results/setup', { action: 'centresSave', e: P, c: '168', text: 'x, Atlantis, 5' });
++  const rd = await S({ action: 'ready', e: P }); assert.equal(rd.ok, true); assert.equal(rd.consts[0].registered, 700 + 455 + 333 + 250); assert.ok(rd.consts[0].emptyWards.includes('Maiella'));
++  await ok('root', '/admin/results/election', { action: 'open', e: P });
++  await no(409, 'root', '/admin/results/setup', { action: 'centresSave', e: P, c: '168', text });                                // locked once open
++});
++
++test('primary winners are recorded on close, can be confirmed or overridden, and fill the general automatically', async () => {
++  const d = await ok('root', '/root/demo', { action: 'start', type: 'primary', c: '168', centres: 12, streams: 1, anomaly: 0, seed: 11 });
++  for (let i = 0; i < 60; i++) { const r = await ok('root', '/root/demo', { action: 'step', e: d.e, n: 25 }); if (r.run !== 'run') break; }
++  await ok('root', '/root/demo', { action: 'finish', e: d.e });
++  const w = (await S({ action: 'winners', e: d.e })).rows; assert.ok(w.length >= 9, 'one winner row per race'); const mp = w.find(x => x.r === 'mp168'); assert.ok(mp.n && mp.st === 'auto' && mp.pct > 0 && !mp.tie);
++  const el = (await ok('root', '/admin/results/election', { action: 'get', e: d.e })).election, other = el.races.mp168.cands.find(c => c.n !== mp.n);
++  await S({ action: 'winnerSet', e: d.e, r: 'mp168', cid: other.id }); await S({ action: 'winnersCompute', e: d.e });
++  const mp2 = (await S({ action: 'winners', e: d.e })).rows.find(x => x.r === 'mp168'); assert.equal(mp2.n, other.n); assert.equal(mp2.st, 'confirmed', 'a recompute never overwrites a confirmed winner');
++  await no(403, 'special', '/admin/results/setup', { action: 'winnerSet', e: d.e, r: 'mp168' });
++  const g = await S({ action: 'check', type: 'general', consts: ['168'], fromPrimary: d.e, races: [{ k: 'mp', cd: '168', lines: 'Rival One, UDA\nRival Two, ODM' }, { k: 'gov', cd: '032', lines: 'Gov Rival, UDA' }] });
++  assert.equal(g.filled.find(f => f.r === 'mp168').n, other.n); assert.equal(g.races, 1); assert.match(g.warnings[0], /Governor.*no DCP candidate/);   // this demo had no governor race, so there is no winner to bring across
++  const save = await S({ action: 'save', type: 'general', consts: ['168'], fromPrimary: d.e, races: [{ k: 'mp', cd: '168', lines: 'Rival One, UDA' }] }); G = save.e; assert.match(G, /^g/);
++  const ge = (await ok('root', '/admin/results/election', { action: 'get', e: G })).election; assert.equal(ge.races.mp168.cands[0].n, other.n); assert.equal(ge.races.mp168.cands[0].o, true); assert.equal(ge.races.mp168.cands[1].o, false);
++  const none = await S({ action: 'check', type: 'general', consts: ['168'], races: [{ k: 'mp', cd: '168', lines: 'Rival One, UDA' }] });                         // no primary chosen: no own candidate
++  assert.equal(none.races, 0); assert.match(none.warnings[0], /no DCP candidate/);
++  await ok('root', '/root/demo', { action: 'reset', all: true });
++});
++
++test('screen rule: a candidate who cannot be caught is called, not before', () => {
++  const c = [{ id: 'c1' }, { id: 'c2' }, { id: 'c3' }], st = (node, N) => R.stats(node, N, c);
++  const ward = st({ n: 1, reg: 100, cast: 80, valid: 80, v: { c1: 51, c2: 20, c3: 9 } }, { n: 3, reg: 100 });
++  assert.equal(ward.win, 'c1', '51 of 100 registered with nobody else left to count'); assert.equal(ward.final, false);
++  assert.equal(st({ n: 1, reg: 100, cast: 90, v: { c1: 80, c2: 5 } }, { n: 3, reg: 300 }).win, null, 'two more stations (200 voters) could still flip it');
++  assert.equal(st({ n: 1, reg: 100, cast: 90, v: { c1: 80, c2: 5 } }, { n: 3, reg: 170 }).win, 'c1', 'only 70 voters left, lead is 75: decided');
++  assert.equal(st({ n: 1, reg: 100, cast: 90, v: { c1: 80, c2: 5 } }, { n: 3, reg: 190 }).win, null, '90 left could close a 75 lead: not decided');
++});
+diff --git a/shared/results.js b/shared/results.js
+index 440de6d..1fedee3 100644
+--- a/shared/results.js
++++ b/shared/results.js
+@@ -31,11 +31,23 @@
+   const q = (a, b) => (b > 0 ? Math.round(a * 10000) / (b * 10000) : null);
+   const r4 = x => (x == null ? null : Math.round(x * 10000) / 10000);
+   /** node: roll-up {n,reg,cast,rej,valid,v}; N: {n,reg} totals for the scope (all stations). Fractions, 4 dp. */
++  /* Mathematically decided? The leader cannot be caught if their votes beat the runner-up plus EVERY vote that could still arrive:
++   * all registered voters at stations not yet reporting. Example: a ward with 100 registered voters and one candidate on 51 is
++   * decided, because the other candidates can reach at most 49. When every station has reported (n >= N) the leader simply wins
++   * (a tie has no winner). Unknown registered totals never produce an early call. */
++  function decide(node, N, cands) {
++    const v = (node && node.v) || {}, reg = (node && node.reg) || 0, regAll = (N && N.reg) || 0, nn = (node && node.n) || 0, NN = (N && N.n) || 0;
++    let top = -1, v1 = 0, v2 = 0;
++    cands.forEach((c, i) => { const x = v[c.id] || 0; if (x > v1) { v2 = v1; v1 = x; top = i; } else if (x > v2) v2 = x; });
++    const complete = NN > 0 && nn >= NN, left = complete ? 0 : (regAll > 0 ? Math.max(0, regAll - reg) : Infinity);
++    const win = top >= 0 && v1 > 0 && v1 > v2 + left;
++    return { win: win ? cands[top].id : null, final: win && complete, lead: v1 - v2, left: Number.isFinite(left) ? left : null };
++  }
+   function stats(node, N, cands) {
+     node = node || {}; N = N || {};
+     const reg = node.reg || 0, cast = node.cast || 0, valid = node.valid || 0, regAll = N.reg || 0, v = node.v || {};
+     return {
+-      n: node.n || 0, N: N.n || 0, reg, regAll, cast, rej: node.rej || 0, valid, turnout: r4(q(cast, reg)), turnoutAll: r4(q(cast, regAll)),
++      n: node.n || 0, N: N.n || 0, reg, regAll, cast, rej: node.rej || 0, valid, turnout: r4(q(cast, reg)), turnoutAll: r4(q(cast, regAll)), ...decide(node, N, cands),
+       cands: cands.map(c => { const x = v[c.id] || 0; return { id: c.id, v: x, ofCast: r4(q(x, cast)), ofValid: r4(q(x, valid)), ofReg: r4(q(x, reg)), ofRegAll: r4(q(x, regAll)) }; })
+     };
+   }
+diff --git a/web/public/index.html b/web/public/index.html
+index 1f01376..e0fe1ee 100644
+--- a/web/public/index.html
++++ b/web/public/index.html
+@@ -35,6 +35,7 @@
+ <script src="js/ui-voices.js"></script>
+ <script src="js/ui-polls.js"></script>
+ <script src="js/ui-results.js"></script>
++<script src="js/ui-setup.js"></script>
+ <script src="js/app.js"></script>
+ </body>
+ </html>
+diff --git a/web/public/js/shared/results.js b/web/public/js/shared/results.js
+index 440de6d..1fedee3 100644
+--- a/web/public/js/shared/results.js
++++ b/web/public/js/shared/results.js
+@@ -31,11 +31,23 @@
+   const q = (a, b) => (b > 0 ? Math.round(a * 10000) / (b * 10000) : null);
+   const r4 = x => (x == null ? null : Math.round(x * 10000) / 10000);
+   /** node: roll-up {n,reg,cast,rej,valid,v}; N: {n,reg} totals for the scope (all stations). Fractions, 4 dp. */
++  /* Mathematically decided? The leader cannot be caught if their votes beat the runner-up plus EVERY vote that could still arrive:
++   * all registered voters at stations not yet reporting. Example: a ward with 100 registered voters and one candidate on 51 is
++   * decided, because the other candidates can reach at most 49. When every station has reported (n >= N) the leader simply wins
++   * (a tie has no winner). Unknown registered totals never produce an early call. */
++  function decide(node, N, cands) {
++    const v = (node && node.v) || {}, reg = (node && node.reg) || 0, regAll = (N && N.reg) || 0, nn = (node && node.n) || 0, NN = (N && N.n) || 0;
++    let top = -1, v1 = 0, v2 = 0;
++    cands.forEach((c, i) => { const x = v[c.id] || 0; if (x > v1) { v2 = v1; v1 = x; top = i; } else if (x > v2) v2 = x; });
++    const complete = NN > 0 && nn >= NN, left = complete ? 0 : (regAll > 0 ? Math.max(0, regAll - reg) : Infinity);
++    const win = top >= 0 && v1 > 0 && v1 > v2 + left;
++    return { win: win ? cands[top].id : null, final: win && complete, lead: v1 - v2, left: Number.isFinite(left) ? left : null };
++  }
+   function stats(node, N, cands) {
+     node = node || {}; N = N || {};
+     const reg = node.reg || 0, cast = node.cast || 0, valid = node.valid || 0, regAll = N.reg || 0, v = node.v || {};
+     return {
+-      n: node.n || 0, N: N.n || 0, reg, regAll, cast, rej: node.rej || 0, valid, turnout: r4(q(cast, reg)), turnoutAll: r4(q(cast, regAll)),
++      n: node.n || 0, N: N.n || 0, reg, regAll, cast, rej: node.rej || 0, valid, turnout: r4(q(cast, reg)), turnoutAll: r4(q(cast, regAll)), ...decide(node, N, cands),
+       cands: cands.map(c => { const x = v[c.id] || 0; return { id: c.id, v: x, ofCast: r4(q(x, cast)), ofValid: r4(q(x, valid)), ofReg: r4(q(x, reg)), ofRegAll: r4(q(x, regAll)) }; })
+     };
+   }
+diff --git a/web/public/js/ui-results.js b/web/public/js/ui-results.js
+index feb18f2..976621b 100644
+--- a/web/public/js/ui-results.js
++++ b/web/public/js/ui-results.js
+@@ -93,7 +93,7 @@
+   const inp = (id, ph, w) => `<input id="${id}" placeholder="${ph}" style="width:${w || 12}rem">`;
+   D.view('/results/root', {
+     render() { const g = D.needAdmin('results'); if (g) return g; if (!['root', 'special'].includes(D.role())) return '<div class="note r">Not for your role</div>'; const root = D.role() === 'root';
+-      return `<h2 style="margin-top:16px">Results control room</h2>${D.adminNav()}
++      return `<h2 style="margin-top:16px">Results control room</h2>${D.adminNav()}<div class="note g mb"><b>New here?</b> <a href="#/results/setup">Open the simple election setup</a>: no JSON, no codes.</div>
+       ${sec('Election', `<div id="rel" class="mut">Loading…</div>${root ? `<div class="row mt">${inp('el_e', 'id e.g. p27ke / g27ke')}<select id="el_t"><option value="primary">Party primary</option><option value="general">General election</option></select>${inp('el_n', 'name', 16)}${inp('el_c', 'constituencies e.g. 168', 12)}</div><textarea id="el_r" rows="9" style="width:100%;font-family:monospace">${esc(TEMPLATE)}</textarea><button class="btn pri mt" data-act="rsElCreate">Create draft election</button><div class="mut mt">Races: lv w/c/k/n = ward/constituency/county/national. Primaries accept only our own aspirants. General: set <code>"p":"UDA"</code> and <code>"o":false</code> for opponents.</div>` : ''}`)}
+       ${root ? demoCardHTML() + scrCardHTML() : ''}
+       ${sec('Polling station roster', `<div class="row">${inp('ro_e', 'election id')}${inp('ro_c', 'constituency', 8)}</div><textarea id="ro_t" rows="6" style="width:100%;font-family:monospace" placeholder="centre_id,centre name,ward_code,registered[,streams]\n0836-01,Naivasha Primary,0836,612,4"></textarea><button class="btn mt" data-act="rsRoster">Save roster (draft only)</button> <button class="btn mt" data-act="rsRosterGet">Load existing</button>`)}
+diff --git a/web/public/js/ui-setup.js b/web/public/js/ui-setup.js
+new file mode 100644
+index 0000000..ce5e6ee
+--- /dev/null
++++ b/web/public/js/ui-setup.js
+@@ -0,0 +1,103 @@
++/* Election setup wizard: plain choices, no JSON, no codes. The server turns them into races, ids and rosters. Root creates; special can check. */
++(function () {
++  const D = window.DCP, $ = D.$, esc = D.esc, fmt = D.fmt;
++  const api = (p, b, o) => (D.backend.rapi ? D.backend.rapi(p, b, o) : Promise.reject(new Error('Needs the live backend')));
++  const setup = b => api('/admin/results/setup', b);
++  const err = x => D.toast(x && x.message ? x.message : 'Failed');
++  const run = async (fn, ok) => { try { const r = await fn(); if (ok) D.toast(ok); return r; } catch (e) { err(e); } };
++  const chip = (t, c) => `<span class="rchip ${c || ''}">${esc(t)}</span>`;
++  const sec = (n, t, b, h) => `<div class="card mb"><h3><span class="rchip ok">${n}</span> ${t}</h3>${h ? `<div class="mut mb">${h}</div>` : ''}${b}</div>`;
++  const W = { meta: null, type: 'primary', name: '', consts: {}, pos: { pres: false, gov: false, sen: false, wr: false, mp: true, mca: true }, lines: {}, from: '', photo: true, ns: 1, e: '', chk: null, cE: '', cC: '', cText: '', cMode: 'merge', cPrev: null, grid: null, rd: null, wE: '', wRows: null };
++  const isRoot = () => D.role() === 'root';
++  const nCons = () => Object.keys(W.consts).filter(c => W.consts[c]);
++  const consOf = c => W.meta.consts.find(x => x.c === c);
++  const raceList = () => {       // what the candidate boxes must cover, derived from the ticks
++    const out = [], cs = nCons().map(consOf), ks = [...new Set(cs.map(c => c.k))];
++    if (W.pos.pres) out.push({ k: 'pres', cd: 'KE', t: 'President', g: 'National' });
++    for (const k of ['gov', 'sen', 'wr']) if (W.pos[k]) for (const kc of ks) out.push({ k, cd: kc, t: W.meta.positions.find(p => p.k === k).label, g: 'County: ' + cs.find(c => c.k === kc).kn });
++    if (W.pos.mp) for (const c of cs) out.push({ k: 'mp', cd: c.c, t: 'MP', g: 'Constituency: ' + c.n });
++    if (W.pos.mca) for (const c of cs) for (const w of c.wards) out.push({ k: 'mca', cd: w.w, t: 'MCA', g: 'Wards of ' + c.n, n: w.n });
++    return out.map(r => ({ ...r, id: r.k === 'pres' ? 'pres' : r.k + r.cd }));
++  };
++  const payload = () => ({ type: W.type, name: W.name, consts: nCons(), fromPrimary: W.type === 'general' ? W.from : '', opts: { photo: W.photo, ns: W.ns }, races: raceList().map(r => ({ k: r.k, cd: r.cd, lines: W.lines[r.id] || '' })).filter(r => r.lines.trim() || W.type === 'general') });
++  const drafts = () => (W.meta ? W.meta.elections.filter(x => x.state === 'draft') : []);
++
++  function html() {
++    if (!W.meta) return '<div class="card c mut">Loading…</div>';
++    const m = W.meta, gen = W.type === 'general', rl = raceList(), prim = m.elections.filter(x => x.type === 'primary');
++    let h = sec(1, 'New election', `
++      <div class="row"><button class="btn ${gen ? '' : 'pri'}" data-act="swType" data-t="primary">Party primary</button><button class="btn ${gen ? 'pri' : ''}" data-act="swType" data-t="general">General election (August)</button></div>
++      <div class="row mt"><input data-f="name" value="${esc(W.name)}" placeholder="Name (optional, made for you)" style="width:22rem"></div>
++      <div class="mt"><b>Where</b> <a href="#" data-act="swAll">select all</a><div class="row mt">${m.consts.map(c => `<label class="mut"><input type="checkbox" data-act="swConst" data-c="${c.c}" ${W.consts[c.c] ? 'checked' : ''}> ${esc(c.n)}</label>`).join('')}</div></div>
++      <div class="mt"><b>Positions</b><div class="row mt">${m.positions.map(p => `<label class="mut"><input type="checkbox" data-act="swPos" data-k="${p.k}" ${W.pos[p.k] ? 'checked' : ''}> ${esc(p.label)}</label>`).join('')}</div></div>
++      <div class="row mt"><label class="mut"><input type="checkbox" data-act="swPhoto" ${W.photo ? 'checked' : ''}> Agents must photograph the signed form</label><label class="mut">Streams per centre <input data-f="ns" value="${W.ns}" inputmode="numeric" style="width:3rem"></label></div>
++      <div class="mut mt">One station and one agent per centre: leave streams at 1.</div>`);
++    if (!nCons().length) return h + '<div class="note mt">Tick at least one constituency to continue.</div>';
++    h += sec(2, 'Candidates', `${gen ? `<div class="row mb"><b>Our candidates come from</b><select data-change="swFrom"><option value="">(none: type them)</option>${prim.map(x => `<option value="${x.e}" ${W.from === x.e ? 'selected' : ''}>${esc(x.name)} (${x.e})</option>`).join('')}</select></div><div class="mut mb">Primary winners are added as our candidate automatically. Type only the rivals, one per line as <b>Name, Party</b>.</div>` : '<div class="mut mb">One aspirant per line.</div>'}` +
++      (rl.length ? (() => { let g = '', last = ''; for (const r of rl) { if (r.g !== last) { if (last.startsWith('Wards')) g += '</details>'; g += r.g.startsWith('Wards') ? `<details class="mt"><summary><b>${esc(r.g)}</b></summary>` : `<div class="mt"><b>${esc(r.g)}</b></div>`; last = r.g; } g += `<div class="mt"><label class="mut">${esc(r.n || r.t)}</label><textarea data-l="${r.id}" rows="3" style="width:100%" placeholder="${gen ? 'Rival Name, Party' : 'Aspirant name'}">${esc(W.lines[r.id] || '')}</textarea></div>`; } return g + (last.startsWith('Wards') ? '</details>' : ''); })() : '<div class="note">Tick a position above.</div>'));
++    const c = W.chk;
++    h += sec(3, 'Review and create', `<div class="row"><button class="btn" data-act="swCheck">Check</button>${isRoot() ? `<button class="btn pri" data-act="swSave">${W.e ? 'Update draft' : 'Create election'}</button>` : '<span class="mut">Only root can create.</span>'}</div>` +
++      (c ? `<div class="mt"><b>${esc(c.name)}</b>: ${c.races} races, ${c.candidates} candidates ${c.filled && c.filled.length ? chip(c.filled.length + ' primary winners added', 'ok') : ''}</div>${(c.warnings || []).map(x => `<div class="note r mt">${esc(x)}</div>`).join('')}${c.warnings && c.warnings.length && isRoot() ? '<div class="mt"><button class="btn" data-act="swSave" data-force="1">Create anyway (skip those races)</button></div>' : ''}` : '') + (W.e ? `<div class="note g mt">Saved as draft <b>${esc(W.e)}</b>. Next: add the polling centres below.</div>` : ''));
++    h += centresCard(); h += winnersCard(); return h;
++  }
++  function centresCard() {
++    const dr = drafts(); if (!dr.length) return sec(4, 'Polling centres and registered voters', '<div class="mut">Create a draft election first.</div>');
++    if (!W.cE || !dr.some(x => x.e === W.cE)) W.cE = (W.e && dr.some(x => x.e === W.e) ? W.e : dr[0].e);
++    const el = dr.find(x => x.e === W.cE), cons = el.consts.map(consOf); if (!W.cC || !el.consts.includes(W.cC)) W.cC = el.consts[0];
++    const p = W.cPrev;
++    return sec(4, 'Polling centres and registered voters', `
++      <div class="row"><select data-change="cpEl">${dr.map(x => `<option value="${x.e}" ${x.e === W.cE ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select><select data-change="cpC">${cons.map(c => `<option value="${c.c}" ${c.c === W.cC ? 'selected' : ''}>${esc(c.n)}</option>`).join('')}</select></div>
++      <div class="mut mt">Paste or upload the IEBC list: one centre per line, <b>centre name, ward, registered voters</b> (any order, tab or comma). Codes and ids are made for you; turnout and totals are worked out automatically.</div>
++      <textarea data-f="cText" rows="6" style="width:100%" placeholder="Naivasha Primary School, Biashara, 612">${esc(W.cText)}</textarea>
++      <div class="row mt"><input type="file" id="cf" accept=".csv,.txt,.tsv"><label class="mut"><input type="radio" name="cm" data-act="cpMode" data-m="merge" ${W.cMode === 'merge' ? 'checked' : ''}> add and update</label><label class="mut"><input type="radio" name="cm" data-act="cpMode" data-m="replace" ${W.cMode === 'replace' ? 'checked' : ''}> replace all</label><button class="btn" data-act="cpCheck">Check</button><button class="btn pri" data-act="cpSave">Save centres</button></div>
++      ${p ? `<div class="mt">${p.errors && p.errors.length ? p.errors.slice(0, 8).map(x => `<div class="note r">${esc(x.msg)}</div>`).join('') : chip('Looks good', 'ok')} <b>${fmt(p.centres)}</b> centres, <b>${fmt(p.registered)}</b> registered voters${Object.entries(p.wards || {}).length ? '<div class="mut">' + Object.entries(p.wards).map(([w, s]) => `${esc(wn(w))}: ${s.n} centres, ${fmt(s.reg)}`).join(' &middot; ') + '</div>' : ''}</div>` : ''}
++      <div class="row mt"><button class="btn" data-act="cpGrid">Edit saved centres</button><button class="btn" data-act="cpReady">Ready to open?</button></div>
++      ${W.grid ? gridHTML() : ''}${W.rd ? readyHTML() : ''}`, 'Do this after the IEBC announcement. You can come back and change numbers until you open the election.');
++  }
++  const wn = w => { for (const c of W.meta.consts) { const x = c.wards.find(k => k.w === w); if (x) return x.n; } return w; };
++  const gridHTML = () => `<div class="mt"><b>Saved centres</b> (change a number, then Save changes)<table class="tbl" style="width:100%"><tr><th>Centre</th><th>Ward</th><th>Registered</th><th>Streams</th></tr>${W.grid.map((r, i) => `<tr><td>${esc(r.n)}</td><td>${esc(wn(r.w))}</td><td><input data-g="${i}" data-gf="reg" value="${r.reg}" inputmode="numeric" style="width:5rem"></td><td><input data-g="${i}" data-gf="ns" value="${r.ns || 1}" inputmode="numeric" style="width:3rem"></td></tr>`).join('')}</table><button class="btn pri mt" data-act="cpGridSave">Save changes</button></div>`;
++  const readyHTML = () => { const r = W.rd; return `<div class="mt"><b>${esc(r.name)}</b>: ${r.races} races${r.consts.map(c => `<div>${c.centres ? chip('OK', 'ok') : chip('MISSING', 'bad')} ${esc(c.n)}: ${fmt(c.centres)} centres, ${fmt(c.registered)} registered${c.emptyWards.length ? `<div class="mut">No centres yet in: ${esc(c.emptyWards.join(', '))}</div>` : ''}</div>`).join('')}${isRoot() ? `<div class="mt"><button class="btn ${r.ok ? 'pri' : ''}" data-act="cpOpen" ${r.ok ? '' : 'disabled'}>Open election for results</button> <span class="mut">After this, centres and candidates are locked.</span></div>` : ''}</div>`; };
++  function winnersCard() {
++    const prim = W.meta.elections.filter(x => x.type === 'primary' && x.state !== 'draft'); if (!prim.length) return sec(5, 'Primary winners', '<div class="mut">Winners appear here once a primary is closed.</div>');
++    if (!W.wE) W.wE = prim[0].e; const rows = W.wRows;
++    return sec(5, 'Primary winners', `<div class="row"><select data-change="wpEl">${prim.map(x => `<option value="${x.e}" ${x.e === W.wE ? 'selected' : ''}>${esc(x.name)} (${x.state})</option>`).join('')}</select>${isRoot() ? '<button class="btn" data-act="wpCompute">Recalculate</button>' : ''}</div>` +
++      (rows ? `<table class="tbl mt" style="width:100%"><tr><th>Race</th><th>Winner</th><th>Votes</th><th>Share</th><th>Lead</th><th></th></tr>${rows.map(w => `<tr><td>${esc(w.pos)}</td><td>${w.n ? `<b>${esc(w.n)}</b>` : chip(w.tie ? 'TIE / no votes' : '-', 'bad')}</td><td>${fmt(w.v)}</td><td>${(w.pct * 100).toFixed(1)}%</td><td>${fmt(w.margin)}</td><td>${chip(w.st === 'confirmed' ? 'confirmed' : w.final ? 'final count' : 'counting', w.st === 'confirmed' ? 'ok' : '')}${isRoot() && w.n && w.st !== 'confirmed' ? `<button class="btn xs" data-act="wpConfirm" data-r="${w.r}">Confirm</button>` : ''}${isRoot() ? `<button class="btn xs" data-act="wpPick" data-r="${w.r}">Change</button>` : ''}</td></tr>`).join('')}</table><div class="mut mt">Winners are carried into the general election automatically when you pick this primary in step 2.</div>` : '<div class="mt mut">Loading…</div>'), 'Tracked automatically when a primary is closed or sealed.');
++  }
++  const paint = () => { const el = $('#sw'); if (!el) return; const y = window.scrollY; el.innerHTML = html(); window.scrollTo(0, y); };
++  const load = async () => { W.meta = await setup({ action: 'meta' }); if (!Object.keys(W.consts).length && W.meta.consts.find(c => c.c === '168')) W.consts['168'] = true; paint(); };
++
++  D.view('/results/setup', {
++    render() { const g = D.needAdmin('results'); if (g) return g; if (!['root', 'special'].includes(D.role())) return '<div class="note r">Not for your role</div>'; return `<h2 style="margin-top:16px">Election setup</h2>${D.adminNav()}<div class="mut mb">Choose, paste, confirm. The system does the coding. <a href="#/results/root">Control room</a></div><div id="sw"><div class="card c mut">Loading…</div></div>`; },
++    async mount() {
++      try { await load(); } catch (e) { err(e); return; }
++      const root = $('#sw');
++      root.addEventListener('input', ev => { const t = ev.target; if (t.dataset.l) W.lines[t.dataset.l] = t.value; else if (t.dataset.f === 'name') W.name = t.value; else if (t.dataset.f === 'ns') W.ns = Math.min(40, Math.max(1, parseInt(t.value, 10) || 1)); else if (t.dataset.f === 'cText') W.cText = t.value; else if (t.dataset.g != null && W.grid) W.grid[+t.dataset.g][t.dataset.gf] = parseInt(t.value, 10) || 0; });
++      root.addEventListener('change', ev => { const t = ev.target; if (t.id === 'cf' && t.files && t.files[0]) { const fr = new FileReader(); fr.onload = () => { W.cText = String(fr.result || '').slice(0, 400000); W.cPrev = null; paint(); }; fr.readAsText(t.files[0]); } });
++    }
++  });
++  const on = (n, f) => D.act(n, (el, ev) => { f(el, ev); });
++  on('swType', el => { W.type = el.dataset.t; W.chk = null; paint(); });
++  on('swConst', el => { W.consts[el.dataset.c] = el.checked; W.chk = null; paint(); });
++  on('swAll', (el, ev) => { if (ev && ev.preventDefault) ev.preventDefault(); const all = W.meta.consts.every(c => W.consts[c.c]); W.meta.consts.forEach(c => { W.consts[c.c] = !all; }); paint(); });
++  on('swPos', el => { W.pos[el.dataset.k] = el.checked; W.chk = null; paint(); });
++  on('swPhoto', el => { W.photo = el.checked; });
++  on('swFrom', el => { W.from = el.value; W.chk = null; paint(); });
++  on('swCheck', () => run(async () => { W.chk = await setup({ action: 'check', ...payload() }); paint(); }));
++  on('swSave', el => { if (!confirm('Create this election as a draft? You can still change it until you open it.')) return; run(async () => { const r = await setup({ action: 'save', ...payload(), e: W.e, force: el.dataset.force === '1' }); W.e = r.e; W.chk = r; await load(); W.cE = r.e; paint(); }, 'Saved'); });
++  on('cpEl', el => { W.cE = el.value; W.cC = ''; W.cPrev = null; W.grid = null; W.rd = null; paint(); });
++  on('cpC', el => { W.cC = el.value; W.cPrev = null; W.grid = null; paint(); });
++  on('cpMode', el => { W.cMode = el.dataset.m; });
++  const cbody = () => ({ e: W.cE, c: W.cC, text: W.cText, mode: W.cMode });
++  on('cpCheck', () => run(async () => { W.cPrev = await setup({ action: 'centresCheck', ...cbody() }); paint(); }));
++  on('cpSave', () => run(async () => { W.cPrev = await setup({ action: 'centresSave', ...cbody() }); W.cText = ''; W.grid = null; W.rd = null; paint(); }, 'Centres saved'));
++  on('cpGrid', () => run(async () => { const r = await api('/admin/results/roster', { e: W.cE, c: W.cC }); W.grid = Object.entries(r.rows).map(([st, x]) => ({ st, ...x })).sort((a, b) => (a.st < b.st ? -1 : 1)); paint(); }));
++  on('cpGridSave', () => run(async () => { W.cPrev = await setup({ action: 'centresSave', e: W.cE, c: W.cC, rows: W.grid }); paint(); }, 'Saved'));
++  on('cpReady', () => run(async () => { W.rd = await setup({ action: 'ready', e: W.cE }); paint(); }));
++  on('cpOpen', () => { if (!confirm('Open this election for results? Centres and candidates are locked from now on.')) return; run(async () => { await api('/admin/results/election', { action: 'open', e: W.cE }); W.rd = null; await load(); }, 'Election is open'); });
++  const wload = async () => { W.wRows = (await setup({ action: 'winners', e: W.wE })).rows; paint(); };
++  on('wpEl', el => { W.wE = el.value; W.wRows = null; paint(); run(wload); });
++  on('wpCompute', () => run(async () => { W.wRows = (await setup({ action: 'winnersCompute', e: W.wE })).rows; paint(); }, 'Recalculated'));
++  on('wpConfirm', el => run(async () => { await setup({ action: 'winnerSet', e: W.wE, r: el.dataset.r }); await wload(); }, 'Confirmed'));
++  on('wpPick', el => run(async () => { const g = await api('/admin/results/election', { action: 'get', e: W.wE }), race = g.election.races[el.dataset.r], list = race.cands.map((c, i) => `${i + 1}. ${c.n}`).join('\n'), n = parseInt(prompt(`Winner of ${race.pos}? Type the number:\n${list}`), 10); if (!n || !race.cands[n - 1]) return; await setup({ action: 'winnerSet', e: W.wE, r: el.dataset.r, cid: race.cands[n - 1].id }); await wload(); }, 'Winner set'));
++  const wr0 = D.views['/results/setup'].mount; D.views['/results/setup'].mount = async function () { await wr0.apply(this, arguments); if (W.meta && W.meta.elections.some(x => x.type === 'primary' && x.state !== 'draft')) { W.wE = W.wE || W.meta.elections.find(x => x.type === 'primary' && x.state !== 'draft').e; run(wload); } };
++})();
+diff --git a/web/public/sw.js b/web/public/sw.js
+index dbff5f9..80feace 100644
+--- a/web/public/sw.js
++++ b/web/public/sw.js
+@@ -1,9 +1,9 @@
+ /* Offline-first shell. Static files: serve from cache instantly, refresh in the background (works on dead or very slow links).
+  * Firebase SDK (versioned, immutable) is cached too so a cold start offline still boots. /api/ is never touched. */
+-const V = 'dcp-shell-v5', SDK = 'https://www.gstatic.com/firebasejs/11.0.2/';
++const V = 'dcp-shell-v6', SDK = 'https://www.gstatic.com/firebasejs/11.0.2/';
+ const SHELL = ['./', 'index.html', 'manifest.webmanifest', 'css/app.css', 'assets/brand/dcp-logo.png',
+   'js/shared/validate.js', 'js/shared/geo.js', 'js/shared/geo-nakuru.js', 'js/shared/points.js', 'js/shared/aspirant.js', 'js/shared/poll.js', 'js/shared/results.js', 'js/config.js', 'js/core.js', 'js/outbox.js', 'js/xlsx-lite.js',
+-  'js/adapters/local.js', 'js/adapters/firebase.js', 'js/ui-shell.js', 'js/pwa.js', 'js/ui-public.js', 'js/ui-admin.js', 'js/ui-tools.js', 'js/ui-aspirants.js', 'js/ui-voices.js', 'js/ui-polls.js', 'js/ui-results.js', 'js/app.js'];
++  'js/adapters/local.js', 'js/adapters/firebase.js', 'js/ui-shell.js', 'js/pwa.js', 'js/ui-public.js', 'js/ui-admin.js', 'js/ui-tools.js', 'js/ui-aspirants.js', 'js/ui-voices.js', 'js/ui-polls.js', 'js/ui-results.js', 'js/ui-setup.js', 'js/app.js'];
+ const SDK_ENTRIES = ['firebase-app.js', 'firebase-auth.js', 'firebase-database.js'].map(f => SDK + f);
+ 
+ async function crawl(c, url, seen, depth) {      // cache an SDK module and the modules it imports (best effort)
