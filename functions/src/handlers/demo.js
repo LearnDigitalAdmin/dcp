@@ -191,7 +191,7 @@ async function finish(ctx, body) {
 async function wipeWhere(col, field, val) { for (;;) { const s = await fs().collection(col).where(field, '==', val).limit(400).get(); if (!s.docs.length) return; const b = fs().batch(); s.docs.forEach(d => b.delete(d.ref)); await b.commit(); if (s.docs.length < 400) return; } }
 async function wipe(e) {
   const el = await demoOnly(e);
-  await wipeWhere('ledger', 'e', e); await wipeWhere('slots', 'e', e);
+  await wipeWhere('ledger', 'e', e); await wipeWhere('slots', 'e', e); await wipeWhere('winners', 'e', e);
   for (const c of el.consts) await fs().collection('rosters').doc(`${e}_${c}`).delete();
   await fs().collection('chain').doc(e).delete(); await fs().collection('elections').doc(e).delete();
   await rt().ref().update({ [`res/${e}`]: null, [`public/res/el/${e}`]: null, [`adm/demo/${e}`]: null });

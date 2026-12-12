@@ -21,6 +21,7 @@ const res = require('./handlers/results');
 const resA = require('./handlers/resultsAdmin');
 const demoH = require('./handlers/demo');
 const scr = require('./handlers/screen');
+const setupH = require('./handlers/setup');
 
 // auth: 'none' | 'user' (any signed-in) ; roles are enforced inside handlers; strict = check token revocation
 const ROUTES = {
@@ -87,6 +88,7 @@ const ROUTES = {
   'POST /results/confirm': { h: res.confirm, auth: 'user', strict: true },
   'POST /admin/results/form': { h: res.form, auth: 'user', strict: true },
   'POST /admin/results/election': { h: resA.election, auth: 'user', strict: true },
+  'POST /admin/results/setup': { h: setupH.setup, auth: 'user', strict: true },
   'POST /admin/results/roster': { h: resA.roster, auth: 'user', strict: true },
   'POST /admin/results/assign': { h: resA.assign, auth: 'user', strict: true },
   'POST /root/results/ctl': { h: resA.ctl, auth: 'user', strict: true },

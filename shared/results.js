@@ -31,11 +31,23 @@
   const q = (a, b) => (b > 0 ? Math.round(a * 10000) / (b * 10000) : null);
   const r4 = x => (x == null ? null : Math.round(x * 10000) / 10000);
   /** node: roll-up {n,reg,cast,rej,valid,v}; N: {n,reg} totals for the scope (all stations). Fractions, 4 dp. */
+  /* Mathematically decided? The leader cannot be caught if their votes beat the runner-up plus EVERY vote that could still arrive:
+   * all registered voters at stations not yet reporting. Example: a ward with 100 registered voters and one candidate on 51 is
+   * decided, because the other candidates can reach at most 49. When every station has reported (n >= N) the leader simply wins
+   * (a tie has no winner). Unknown registered totals never produce an early call. */
+  function decide(node, N, cands) {
+    const v = (node && node.v) || {}, reg = (node && node.reg) || 0, regAll = (N && N.reg) || 0, nn = (node && node.n) || 0, NN = (N && N.n) || 0;
+    let top = -1, v1 = 0, v2 = 0;
+    cands.forEach((c, i) => { const x = v[c.id] || 0; if (x > v1) { v2 = v1; v1 = x; top = i; } else if (x > v2) v2 = x; });
+    const complete = NN > 0 && nn >= NN, left = complete ? 0 : (regAll > 0 ? Math.max(0, regAll - reg) : Infinity);
+    const win = top >= 0 && v1 > 0 && v1 > v2 + left;
+    return { win: win ? cands[top].id : null, final: win && complete, lead: v1 - v2, left: Number.isFinite(left) ? left : null };
+  }
   function stats(node, N, cands) {
     node = node || {}; N = N || {};
     const reg = node.reg || 0, cast = node.cast || 0, valid = node.valid || 0, regAll = N.reg || 0, v = node.v || {};
     return {
-      n: node.n || 0, N: N.n || 0, reg, regAll, cast, rej: node.rej || 0, valid, turnout: r4(q(cast, reg)), turnoutAll: r4(q(cast, regAll)),
+      n: node.n || 0, N: N.n || 0, reg, regAll, cast, rej: node.rej || 0, valid, turnout: r4(q(cast, reg)), turnoutAll: r4(q(cast, regAll)), ...decide(node, N, cands),
       cands: cands.map(c => { const x = v[c.id] || 0; return { id: c.id, v: x, ofCast: r4(q(x, cast)), ofValid: r4(q(x, valid)), ofReg: r4(q(x, reg)), ofRegAll: r4(q(x, regAll)) }; })
     };
   }

@@ -51,6 +51,10 @@ async function openCore(e, el) {
 }
 /** close (open -> closed) or seal (closed -> sealed): one chained control entry. Shared with the demo engine. */
 async function advance(e, act, uid, why) {
+  await advanceCore(e, act, uid, why);
+  try { if ((await S.getElection(e, { fresh: true })).type === 'primary') await require('../lib/winners').compute(e); } catch (x) { /* winners are recomputable; never block close/seal */ }
+}
+async function advanceCore(e, act, uid, why) {
   const ref = fs().collection('elections').doc(e), chainRef = fs().collection('chain').doc(e), key = KEY();
     const want = act === 'close' ? 'closed' : 'sealed', from = act === 'close' ? 'open' : 'closed';
     const en = await fs().runTransaction(async tx => {
