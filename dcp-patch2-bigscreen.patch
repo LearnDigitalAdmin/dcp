@@ -1,0 +1,576 @@
+diff --git a/functions/src/handlers/results.js b/functions/src/handlers/results.js
+index c677a6e..94a47ce 100644
+--- a/functions/src/handlers/results.js
++++ b/functions/src/handlers/results.js
+@@ -208,7 +208,11 @@ async function liveData(e, r) {
+     return { roll: { w, c, k, n }, t, N, head, feed: Object.values(feed).sort((x, y) => y.q - x.q).slice(0, 8) };
+   });
+ }
+-async function pubLive(ctx) { await gate(ctx); return buildLive(q1(ctx, 'e', C.ID.e), q1(ctx, 'r', C.ID.r)); }
++async function pubLive(ctx) {
++  await gate(ctx); const e = q1(ctx, 'e', C.ID.e), r = q1(ctx, 'r', C.ID.r), P = require('../lib/positions'), rc = raceOf(await metaOf(e), r);
++  if ((await P.offMap())[P.posOf(r, rc)]) throw E.conflict('HQ has switched off live streaming of this position for now.');
++  return buildLive(e, r);
++}
+ /** The live payload for one race. Also used by the one-session TV links (handlers/screen.js). */
+ async function buildLive(e, r) {
+   const m = await metaOf(e), rc = raceOf(m, r), d = await liveData(e, r);
+diff --git a/functions/src/handlers/screen.js b/functions/src/handlers/screen.js
+index 50d746a..cd10a71 100644
+--- a/functions/src/handlers/screen.js
++++ b/functions/src/handlers/screen.js
+@@ -17,15 +17,21 @@ const { audit } = require('../lib/audit');
+ const C = require('../lib/results');
+ const S = require('../lib/rstore');
+ const Res = require('./results');
++const P = require('../lib/positions');
++const R = require('../shared/results');
+ const geo = require('../shared/geo-nakuru');
+ const { rt } = S;
+ 
+ const SEEN_MS = 45000, BEAT_MS = 20000, MAX_ACTIVE = 10;
+ const TOKEN_RE = /^[A-Za-z0-9_-]{32}$/, SID_RE = /^[A-Za-z0-9]{8,40}$/, ID_RE = /^[a-f0-9]{12}$/;
+-const CN = {}; for (const [, , cons] of geo.counties) for (const c of cons) CN[c[0]] = c[1];
++const CN = {}, KN = {}; for (const [kc, kn, cons] of geo.counties) { KN[kc] = kn; for (const c of cons) CN[c[0]] = c[1]; }
++const NAMES = { w: C.WARD_NAME, c: CN, k: KN };
++const scene = x => ({ r: x.r || null, u: x.u !== false, sec: Math.min(120, Math.max(5, Math.round(x.sec || 15))), hold: !!x.hold, cv: x.cv || 0 });
++const latestOpen = async () => { const l = await S.memo('scr:el', 5000, async () => (await rt().ref('public/res/el').once('value')).val() || {}), ids = Object.keys(l); return ids.find(i => l[i].st === 'open' && !l[i].dm) || ids.find(i => l[i].st === 'open') || ids[0] || null; };
++const racesOf = (m, off) => Object.entries(m.races).map(([r, x]) => { const k = P.posOf(r, x); return { r, pos: x.pos, lv: x.lv, cd: x.cd, k, rank: P.POS[k].rank, off: !!(off && off[k]) }; }).sort(P.byImportance);
+ const clean = (s, n) => String(s == null ? '' : s).replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, n);
+ const refOf = h => rt().ref(`adm/screens/${h}`);
+-const view = (h, x, now) => ({ id: h.slice(0, 12), nm: x.nm, e: x.e || null, r: x.r || null, st: x.st === 'active' && x.exp && x.exp < now ? 'expired' : x.st, exp: x.exp, inUse: !!(x.sid && now - (x.seen || 0) < SEEN_MS), seen: x.seen || null, at: x.at });
++const view = (h, x, now) => ({ id: h.slice(0, 12), nm: x.nm, e: x.e || null, r: x.r || null, u: x.u !== false, sec: scene(x).sec, hold: !!x.hold, st: x.st === 'active' && x.exp && x.exp < now ? 'expired' : x.st, exp: x.exp, inUse: !!(x.sid && now - (x.seen || 0) < SEEN_MS), seen: x.seen || null, at: x.at });
+ async function find(id) { if (!ID_RE.test(String(id || ''))) throw E.badRequest('Bad screen id'); const all = (await rt().ref('adm/screens').once('value')).val() || {}, h = Object.keys(all).find(k => k.startsWith(id)); if (!h) throw E.notFound('Screen link not found'); return [h, all[h]]; }
+ 
+ async function create(ctx, body, from) {
+@@ -34,13 +40,21 @@ async function create(ctx, body, from) {
+   const e = body.e ? String(body.e) : '', r = body.r ? String(body.r) : '';
+   if (e && !C.ID.e.test(e)) throw E.badRequest('Bad election id'); if (r && !C.ID.r.test(r)) throw E.badRequest('Bad race id');
+   const token = crypto.randomBytes(24).toString('base64url'), h = sha256(token), hours = Math.min(168, Math.max(1, Math.round(Number(body.hours) || (from && from.hours) || 24)));
+-  await refOf(h).set({ nm: clean(body.nm, 40) || 'Big screen', e: e || null, r: r || null, st: 'active', exp: now + hours * 3600000, at: now, by: ctx.user.uid });
++  await refOf(h).set({ nm: clean(body.nm, 40) || 'Big screen', e: e || null, r: r || null, u: body.u !== false, sec: scene(body).sec, st: 'active', cv: 0, exp: now + hours * 3600000, at: now, by: ctx.user.uid });
+   await audit(ctx, 'screen.create', h.slice(0, 12), { e: e || null }); return { ok: true, id: h.slice(0, 12), token, hours };
+ }
+ async function admin(ctx, body) {
+   requireRole(ctx.user, ['root']); guard(ctx.flags, { feature: null, mutating: true, role: 'root' });
+   const act = String(body.action || 'list'), now = Date.now();
+-  if (act === 'list') { const all = (await rt().ref('adm/screens').once('value')).val() || {}; return { rows: Object.entries(all).map(([h, x]) => view(h, x, now)).sort((a, b) => b.at - a.at) }; }
++  if (act === 'list') {
++    const all = (await rt().ref('adm/screens').once('value')).val() || {}, off = await P.offMap(), rows = Object.entries(all).map(([h, x]) => view(h, x, now)).sort((a, b) => b.at - a.at), races = {}, auto = await latestOpen();
++    for (const x of rows) { x.eff = x.e || auto; if (x.eff && !races[x.eff]) { try { races[x.eff] = racesOf(await Res.metaOf(x.eff), off).map(({ r, pos, k, off: o }) => ({ r, pos, k, off: o })); } catch (e) { races[x.eff] = []; } } }
++    return { rows, races, off, positions: Object.entries(P.POS).map(([k, p]) => ({ k, label: p.label })) };
++  }
++  if (act === 'posOff') {
++    const off = {}; for (const k of Array.isArray(body.off) ? body.off : []) if (P.POS[k]) off[k] = 1;
++    await rt().ref('adm/posOff').set(Object.keys(off).length ? off : null); S.bust('posoff'); await audit(ctx, 'screen.posOff', null, { off: Object.keys(off) }); return { ok: true, off };
++  }
+   if (act === 'create') return create(ctx, body);
+   if (act === 'purge') { const all = (await rt().ref('adm/screens').once('value')).val() || {}, upd = {}; for (const [k, v] of Object.entries(all)) if (v.st !== 'active' || (v.exp && v.exp < now)) upd[`adm/screens/${k}`] = null; await rt().ref().update(upd); return { ok: true, removed: Object.keys(upd).length }; }
+   const [h, x] = await find(body.id);
+@@ -49,9 +63,11 @@ async function admin(ctx, body) {
+   if (act === 'set') {
+     const upd = {}; if (body.e !== undefined) { const e = String(body.e || ''); if (e && !C.ID.e.test(e)) throw E.badRequest('Bad election id'); upd.e = e || null; }
+     if (body.r !== undefined) { const r = String(body.r || ''); if (r && !C.ID.r.test(r)) throw E.badRequest('Bad race id'); upd.r = r || null; }
+-    if (body.nm !== undefined) upd.nm = clean(body.nm, 40) || x.nm; if (!Object.keys(upd).length) throw E.badRequest('Nothing to change'); await refOf(h).update(upd); return { ok: true };
++    if (body.nm !== undefined) upd.nm = clean(body.nm, 40) || x.nm;
++    if (body.u !== undefined) upd.u = !!body.u; if (body.hold !== undefined) upd.hold = !!body.hold; if (body.sec !== undefined) upd.sec = Math.min(120, Math.max(5, Math.round(Number(body.sec) || 15)));
++    if (!Object.keys(upd).length) throw E.badRequest('Nothing to change'); upd.cv = (x.cv || 0) + 1; await refOf(h).update(upd); return { ok: true };
+   }
+-  if (act === 'rotate') { await refOf(h).update({ st: 'revoked', sid: null, rv: now }); return create(ctx, { nm: x.nm, e: x.e, r: x.r }, { hours: Math.max(1, Math.round(((x.exp || now + 86400000) - (x.at || now)) / 3600000)) }); }
++  if (act === 'rotate') { await refOf(h).update({ st: 'revoked', sid: null, rv: now }); return create(ctx, { nm: x.nm, e: x.e, r: x.r, u: x.u, sec: x.sec }, { hours: Math.max(1, Math.round(((x.exp || now + 86400000) - (x.at || now)) / 3600000)) }); }
+   throw E.badRequest('Unknown action');
+ }
+ 
+@@ -71,14 +87,31 @@ async function poll(ctx, body) {
+     if (!tx.committed) throw new AppError(409, 'IN_USE', 'Another screen is already showing this link.');
+     await refOf(h).update({ seen: now });
+   } else if (now - (rec.seen || 0) > BEAT_MS) await refOf(h).update({ seen: now });  // heartbeat, at most every 20 s
+-  // what to show
+-  let e = rec.e;
+-  if (!e) { const l = (await S.memo('scr:el', 5000, async () => (await rt().ref('public/res/el').once('value')).val() || {})); const ids = Object.keys(l); e = ids.find(i => l[i].st === 'open' && !l[i].dm) || ids.find(i => l[i].st === 'open') || ids[0]; }
+-  if (!e || !C.ID.e.test(e)) return { ok: true, empty: true, nm: rec.nm };
+-  const m = await Res.metaOf(e), races = Object.entries(m.races).map(([r, x]) => ({ r, pos: x.pos })), want = rec.r || String(body.r || ''), r = races.find(x => x.r === want) ? want : races[0].r;
++  // what to show: the server decides (all screens stay in step, positions HQ switched off are never built)
++  const sc = scene(rec), e = rec.e || await latestOpen();
++  if (!e || !C.ID.e.test(e)) return { ok: true, empty: true, nm: rec.nm, cv: sc.cv };
++  if (sc.hold) return { ok: true, hold: true, nm: rec.nm, cv: sc.cv };
++  const m = await Res.metaOf(e), off = await P.offMap(), all = racesOf(m, off), eligible = all.filter(x => !x.off);
++  const base = { ok: true, nm: rec.nm, e, cv: sc.cv, sec: sc.sec, name: m.name, type: m.ty, state: m.st, demo: !!m.dm };
++  if (!eligible.length) return { ...base, blocked: 'All positions are switched off by HQ.' };
++  let focus; if (rec.r) { focus = all.find(x => x.r === rec.r); if (focus && focus.off) return { ...base, blocked: `${focus.pos} is switched off by HQ.` }; }
++  if (!focus) focus = eligible[Math.floor(Date.now() / (sc.sec * 1000)) % eligible.length];
+   const head = (await rt().ref(`res/${e}/head`).once('value')).val() || { seq: 0 };
+-  if (body.seq === head.seq && body.r === r && body.e === e && body.st === m.st) return { ok: true, same: true };
+-  const live = await Res.buildLive(e, r), names = { w: C.WARD_NAME, c: CN };
+-  return { ok: true, nm: rec.nm, e, r, races, pinned: !!rec.r, type: m.ty, name: m.name, state: m.st, demo: !!m.dm, seq: head.seq, live, names };
++  if (body.seq === head.seq && body.r === focus.r && body.e === e && body.st === m.st && body.cv === sc.cv) return { ok: true, same: true };
++  const live = await Res.buildLive(e, focus.r), under = sc.u ? await underOf(e, m, focus, eligible) : [];
++  return { ...base, r: focus.r, pinned: !!rec.r, seq: head.seq, live, under, names: NAMES, races: eligible.map(x => ({ r: x.r, pos: x.pos })), k: focus.k };
++}
++/* the races one step down from the focus (President -> Governors, Governor -> MPs, MP -> MCAs), each as a tiny leader card */
++const CHILD = { n: 'k', k: 'c', c: 'w' };
++async function underOf(e, m, focus, eligible) {
++  const want = CHILD[focus.lv]; if (!want) return [];
++  const list = eligible.filter(x => x.lv === want && (focus.lv === 'n' ? x.k === 'gov' : C.chainOf(x.lv, x.cd)[focus.lv] === focus.cd)).slice(0, 16), out = [];
++  for (const x of list) {
++    const rc = m.races[x.r], cands = rc.c.map(c => ({ id: c.id, n: c.n, p: c.p, own: !!c.o }));
++    const d = await S.memo(`lite:${e}:${x.r}`, 3000, async () => { const [a, b] = await Promise.all([rt().ref(`res/${e}/d/${x.r}/${x.lv}/${x.cd}`).once('value'), rt().ref(`res/${e}/N/${x.lv}/${x.cd}`).once('value')]); return [a.val() || {}, b.val() || {}]; });
++    const st = R.stats(d[0], d[1], cands), top = st.cands.map(c => ({ ...c, ...cands.find(k => k.id === c.id) })).sort((a, b) => b.v - a.v).slice(0, 3);
++    out.push({ r: x.r, lv: x.lv, cd: x.cd, pos: x.pos, n: st.n, N: st.N, turnout: st.turnout, valid: st.valid, win: st.win, final: st.final, top });
++  }
++  return out;
+ }
+ module.exports = { admin, poll };
+diff --git a/functions/src/handlers/setup.js b/functions/src/handlers/setup.js
+index 2117790..aa8d31c 100644
+--- a/functions/src/handlers/setup.js
++++ b/functions/src/handlers/setup.js
+@@ -13,8 +13,7 @@ const A = require('./resultsAdmin');
+ const geo = require('../shared/geo-nakuru');
+ const { fs } = S;
+ 
+-/* display order = importance order on the big screen */
+-const POS = { pres: { label: 'President', lv: 'n', rank: 1 }, gov: { label: 'Governor', lv: 'k', rank: 2 }, sen: { label: 'Senator', lv: 'k', rank: 3 }, wr: { label: 'Woman Representative', lv: 'k', rank: 4 }, mp: { label: 'Member of National Assembly (MP)', lv: 'c', rank: 5 }, mca: { label: 'Member of County Assembly (MCA)', lv: 'w', rank: 6 } };
++const { POS } = require('../lib/positions');
+ const CN = {}, KN = {}, CK = {}, WN = {}; for (const [kc, kn, cons] of geo.counties) { KN[kc] = kn; for (const [cc, cn, ws] of cons) { CN[cc] = cn; CK[cc] = kc; for (const w of ws) WN[w[0]] = w[1]; } }
+ const clean = (s, n) => String(s == null ? '' : s).replace(/[\u0000-\u001f<>]/g, '').trim().slice(0, n);
+ const rootOnly = ctx => { requireRole(ctx.user, ['root']); guard(ctx.flags, { feature: null, mutating: true, role: 'root' }); };
+diff --git a/functions/src/lib/positions.js b/functions/src/lib/positions.js
+new file mode 100644
+index 0000000..041ab92
+--- /dev/null
++++ b/functions/src/lib/positions.js
+@@ -0,0 +1,12 @@
++'use strict';
++/* Position catalogue (single source of truth) + the root-wide streaming switches.
++ * rank = importance on the big screen: President first, then Governor, Senator, Woman Rep, MP, MCA. */
++const S = require('./rstore');
++const POS = { pres: { label: 'President', lv: 'n', rank: 1 }, gov: { label: 'Governor', lv: 'k', rank: 2 }, sen: { label: 'Senator', lv: 'k', rank: 3 }, wr: { label: 'Woman Representative', lv: 'k', rank: 4 }, mp: { label: 'Member of National Assembly (MP)', lv: 'c', rank: 5 }, mca: { label: 'Member of County Assembly (MCA)', lv: 'w', rank: 6 } };
++const BY_LV = { n: 'pres', k: 'gov', c: 'mp', w: 'mca' };
++/** position key of a race: from its id prefix (pres, gov168, mca0836...), else from its level. */
++const posOf = (rid, race) => { const m = /^(pres|gov|sen|wr|mp|mca)/.exec(String(rid)); return m ? m[1] : (BY_LV[race && race.lv] || 'mp'); };
++const byImportance = (a, b) => (a.rank - b.rank) || (a.cd < b.cd ? -1 : a.cd > b.cd ? 1 : 0) || (a.r < b.r ? -1 : 1);
++/** { mca: 1, wr: 1 }: positions HQ has switched off for streaming (big screens and public live pages). Cached 5 s so it costs ~nothing. */
++const offMap = () => S.memo('posoff', 5000, async () => (await S.rt().ref('adm/posOff').once('value')).val() || {});
++module.exports = { POS, posOf, byImportance, offMap };
+diff --git a/functions/test/demo.test.js b/functions/test/demo.test.js
+index 20853c0..dfd5903 100644
+--- a/functions/test/demo.test.js
++++ b/functions/test/demo.test.js
+@@ -112,7 +112,7 @@ test('a TV link: only the hash is stored, one device at a time, kick / revoke /
+   const c = await ok('root', '/root/screen', { action: 'create', nm: 'Hall TV', e: D, hours: 2 }); K = c.token; assert.match(K, /^[A-Za-z0-9_-]{32}$/);
+   assert.ok(!JSON.stringify(rv('adm')).includes(K), 'the token itself is never stored');
+   const a = await poll(K, 'deviceAAAA1'); assert.equal(a.status, 200); assert.equal(a.body.e, D); assert.equal(a.body.demo, true); assert.ok(a.body.live.nodes.c['168']); assert.ok(a.body.races.length >= 1);
+-  const same = await poll(K, 'deviceAAAA1', { seq: a.body.seq, r: a.body.r, e: D, st: a.body.state }); assert.equal(same.body.same, true);
++  const same = await poll(K, 'deviceAAAA1', { seq: a.body.seq, r: a.body.r, e: D, st: a.body.state, cv: a.body.cv }); assert.equal(same.body.same, true);
+   const b = await poll(K, 'deviceBBBB2'); assert.equal(b.status, 409); assert.equal(b.body.error.code, 'IN_USE');
+   await ok('root', '/root/screen', { action: 'kick', id: c.id });
+   assert.equal((await poll(K, 'deviceBBBB2')).status, 200);
+diff --git a/functions/test/screen2.test.js b/functions/test/screen2.test.js
+new file mode 100644
+index 0000000..0c52926
+--- /dev/null
++++ b/functions/test/screen2.test.js
+@@ -0,0 +1,53 @@
++'use strict';
++/* Remote-controlled big screen: importance order, lower-race strip, standby, root-wide position switches. */
++const fake = require('./support/fake-firebase');
++process.env.ID_PEPPER = 'test-pepper'; process.env.DATA_KEYS = JSON.stringify({ current: 'k1', keys: { k1: Buffer.alloc(32, 7).toString('base64') } });
++const test = require('node:test'), assert = require('node:assert/strict');
++const { handle } = require('../src/router');
++console.log = () => { }; console.warn = () => { }; console.error = () => { };
++async function call(token, path, body, method = 'POST') {
++  const [p, qs] = path.split('?'), out = { status: 0, body: null }, res = { set() { return res; }, status(s) { out.status = s; return res; }, send(b) { out.body = typeof b === 'string' ? JSON.parse(b) : b; return res; }, end() { return res; } };
++  await handle({ method, path: '/api' + p, query: Object.fromEntries(new URLSearchParams(qs || '')), headers: token ? { authorization: 'Bearer ' + token } : {}, body, ip: '1.1.1.1' }, res); return out;
++}
++const ok = async (...a) => { const r = await call(...a); assert.equal(r.status, 200, `${a[1]} ${JSON.stringify(a[2])} -> ${r.status} ${JSON.stringify(r.body)}`); return r.body; };
++const poll = (k, s, x = {}) => call(null, '/screen/poll', { k, s, ...x });
++let G, T, id;
++test.before(async () => {
++  fake.user('root', 'r1', 'root@x.org', 'root'); fake.user('special', 's1', 'sp@x.org', 'special');
++  const s = await ok('root', '/root/demo', { action: 'start', type: 'general', scope: 'county', c: '168', centres: 24, streams: 1, seed: 21 }); G = s.e;
++  for (let i = 0; i < 80; i++) { const r = await ok('root', '/root/demo', { action: 'step', e: G, n: 25 }); if (r.run !== 'run') break; }
++  const c = await ok('root', '/root/screen', { action: 'create', nm: 'Main hall', e: G }); T = c.token; id = c.id;
++});
++
++test('auto mode rotates through positions in importance order; Governor leads, MPs run underneath', async () => {
++  const seen = []; const real = Date.now; let t = real();
++  try { for (let i = 0; i < 14; i++) { Date.now = () => t + i * 15000; const r = await poll(T, 'tvAAAAAAA1'); assert.equal(r.status, 200); seen.push(r.body.r); } } finally { Date.now = real; }
++  const order = [...new Set(seen)], gi = order.indexOf('gov'); assert.ok(gi >= 0 && order.filter(r => r.startsWith('mp')).length >= 2, 'both positions come round'); assert.ok(order.slice(gi + 1).concat(order.slice(0, gi)).every(r => r.startsWith('mp')), 'Governor is the most important, MPs follow');
++  const gov = await ok('root', '/root/screen', { action: 'set', id, r: 'gov' }); assert.ok(gov);
++  const p = await poll(T, 'tvAAAAAAA1'); assert.equal(p.body.r, 'gov'); assert.equal(p.body.pinned, true); assert.ok(p.body.under.length >= 1 && p.body.under.every(u => u.r.startsWith('mp')), 'governor is followed by the MPs of the county');
++  assert.ok(p.body.under[0].top.length >= 2 && p.body.under[0].top[0].n && typeof p.body.under[0].N === 'number'); assert.equal(p.body.names.c['168'], 'Naivasha');
++  const wins = p.body.live.nodes.k['032']; assert.equal(typeof wins.final, 'boolean'); assert.ok('win' in wins);
++});
++
++test('remote control: scene changes are seen on the next poll; lower strip and standby switches', async () => {
++  const a = await poll(T, 'tvAAAAAAA1'); const same = await poll(T, 'tvAAAAAAA1', { seq: a.body.seq, r: a.body.r, e: G, st: a.body.state, cv: a.body.cv }); assert.equal(same.body.same, true);
++  await ok('root', '/root/screen', { action: 'set', id, u: false }); const b = await poll(T, 'tvAAAAAAA1', { seq: a.body.seq, r: a.body.r, e: G, st: a.body.state, cv: a.body.cv });
++  assert.equal(b.body.same, undefined); assert.deepEqual(b.body.under, []);
++  await ok('root', '/root/screen', { action: 'set', id, hold: true }); assert.equal((await poll(T, 'tvAAAAAAA1')).body.hold, true);
++  await ok('root', '/root/screen', { action: 'set', id, hold: false, u: true, sec: 30, r: 'gov' }); const c = await poll(T, 'tvAAAAAAA1'); assert.equal(c.body.sec, 30); assert.ok(c.body.under.length);
++  await ok('root', '/root/screen', { action: 'set', id, r: 'mp168' }); const d = await poll(T, 'tvAAAAAAA1'); assert.equal(d.body.r, 'mp168'); assert.deepEqual(d.body.under, [], 'this county demo has no ward races');
++  const l = await ok('root', '/root/screen', { action: 'list' }); assert.equal(l.rows[0].r, 'mp168'); assert.equal(l.rows[0].u, true); assert.equal(l.races[G][0].k, 'gov'); assert.ok(l.positions.some(p => p.k === 'mca'));
++  const bad = await call('special', '/root/screen', { action: 'posOff', off: ['gov'] }); assert.equal(bad.status, 403);
++});
++
++test('root-wide switches: an off position is not built for screens and not served on public pages; pinned-but-off says why', async () => {
++  const pub0 = await call('root', `/public/results/live?e=${G}&r=gov`, null, 'GET'); assert.equal(pub0.status, 200);
++  await ok('root', '/root/screen', { action: 'posOff', off: ['gov'] });
++  const pub = await call('root', `/public/results/live?e=${G}&r=gov`, null, 'GET'); assert.equal(pub.status, 409); assert.match(pub.body.error.message, /switched off/);
++  assert.equal((await call('root', `/public/results/live?e=${G}&r=mp168`, null, 'GET')).status, 200, 'other positions keep streaming');
++  await ok('root', '/root/screen', { action: 'set', id, r: 'gov' }); const pin = await poll(T, 'tvAAAAAAA1'); assert.match(pin.body.blocked, /switched off/); assert.equal(pin.body.live, undefined);
++  await ok('root', '/root/screen', { action: 'set', id, r: '' }); const auto = await poll(T, 'tvAAAAAAA1'); assert.ok(auto.body.r.startsWith('mp'), 'auto skips the switched-off position');
++  const l = await ok('root', '/root/screen', { action: 'list' }); assert.equal(l.off.gov, 1); assert.equal(l.races[G].find(x => x.k === 'gov').off, true);
++  await ok('root', '/root/screen', { action: 'posOff', off: [] }); assert.equal((await call('root', `/public/results/live?e=${G}&r=gov`, null, 'GET')).status, 200);
++  await ok('root', '/root/demo', { action: 'reset', all: true });
++});
+diff --git a/web/public/js/screen.js b/web/public/js/screen.js
+index ae270fa..686bbaa 100644
+--- a/web/public/js/screen.js
++++ b/web/public/js/screen.js
+@@ -1,98 +1,137 @@
+-/* Big-screen results page. Deliberately plain ES5, no frameworks, no storage requirement, no service worker: it has to run on
+- * old smart-TV browsers, set-top boxes and projectors. The link (#k=TOKEN) is the only credential; ONE device may show it at a time. */
++/* Big-screen results page. Plain ES5, no frameworks: runs on old smart-TV browsers. HQ (root) decides what is shown, remotely;
++ * this page only draws what the server sends: the focus race, the races one level down, winners and the ticker.
++ * The link (#k=TOKEN) is the only credential; ONE device may show it at a time. */
+ (function () {
+   'use strict';
+-  var W = 1920, H = 1080, ROT_MS = 15000, S = { k: '', sid: '', seq: -1, r: '', e: '', st: '', d: null, bad: 0, stop: false, wait: 5000, t: 0, rot: 0, ri: 0 };
+-  var $v = document.getElementById('v'), $st = document.getElementById('stage');
++  var W = 1920, H = 1080, COL = ['#3b82f6', '#10b981', '#a855f7', '#f97316', '#ef4444', '#06b6d4', '#ec4899', '#84cc16'], CHILD = { n: 'k', k: 'c', c: 'w' }, LVN = { n: 'National', k: 'County', c: 'Constituency', w: 'Ward' }, CHN = { k: 'Counties', c: 'Constituencies', w: 'Wards' };
++  var S = { k: '', sid: '', seq: -1, r: '', e: '', st: '', cv: -1, d: null, bad: 0, stop: false, wait: 5000, t: 0, pv: {}, pw: {}, page: 0, key: '' };
++  var $v = document.getElementById('v'), $st = document.getElementById('stage'), anim = [], raf = window.requestAnimationFrame || window.webkitRequestAnimationFrame || function (f) { return setTimeout(function () { f(new Date().getTime()); }, 33); };
+   function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
+   function fmt(n) { n = Math.round(Number(n) || 0); return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ','); }
+-  function pct(v) { return v == null ? '-' : (v * 100).toFixed(1) + '%'; }
++  function p1(v) { return ((Number(v) || 0) * 100).toFixed(1); }
+   function clock() { var d = new Date(), m = d.getMinutes(); return d.getHours() + ':' + (m < 10 ? '0' : '') + m; }
++  function ini(n) { var a = String(n || '?').replace(/[^A-Za-z ]/g, '').split(/\s+/); return ((a[0] || '?').charAt(0) + (a.length > 1 ? a[a.length - 1].charAt(0) : '')).toUpperCase(); }
+   function rid() { var a = '', c = 'abcdefghijklmnopqrstuvwxyz0123456789', i; try { var u = new Uint8Array(16); (window.crypto || window.msCrypto).getRandomValues(u); for (i = 0; i < 16; i++) a += c.charAt(u[i] % 36); return a; } catch (e) { for (i = 0; i < 16; i++) a += c.charAt(Math.floor(Math.random() * 36)); return a; } }
+-  try { S.sid = localStorage.getItem('dcp_scr_sid') || ''; if (!S.sid) { S.sid = rid(); localStorage.setItem('dcp_scr_sid', S.sid); } } catch (e) { S.sid = S.sid || rid(); }   // reload on the same TV keeps its seat
++  try { S.sid = localStorage.getItem('dcp_scr_sid') || ''; if (!S.sid) { S.sid = rid(); localStorage.setItem('dcp_scr_sid', S.sid); } } catch (e) { S.sid = S.sid || rid(); }
+   var m = /[#&?]k=([A-Za-z0-9_-]{32})/.exec(location.hash || ''); S.k = m ? m[1] : '';
+ 
+-  function fit() {
+-    var w = window.innerWidth || document.documentElement.clientWidth || W, h = window.innerHeight || document.documentElement.clientHeight || H, s = Math.min(w / W, h / H), x = Math.max(0, (w - W * s) / 2), y = Math.max(0, (h - H * s) / 2), t = 'scale(' + s + ')';
+-    $st.style.left = x + 'px'; $st.style.top = y + 'px'; $st.style.webkitTransform = t; $st.style.transform = t;
+-  }
++  function fit() { var w = window.innerWidth || W, h = window.innerHeight || H, s = Math.min(w / W, h / H), t = 'scale(' + s + ')'; $st.style.left = Math.max(0, (w - W * s) / 2) + 'px'; $st.style.top = Math.max(0, (h - H * s) / 2) + 'px'; $st.style.webkitTransform = t; $st.style.transform = t; }
+   window.onresize = fit; fit();
+ 
+-  function msg(html, cls) { $v.innerHTML = '<div class="abs hd"><b>Live results</b><span class="clk">' + clock() + '</span></div><div class="abs msg ' + (cls || '') + '">' + html + '</div>'; }
++  /* ---------- count-up numbers and growing bars ---------- */
++  function cu(key, to, kind, cls) { var from = S.pv[key] == null ? 0 : S.pv[key]; S.pv[key] = to; return '<span class="' + (cls || '') + '" data-cu="' + esc(key) + '" data-from="' + from + '" data-to="' + to + '" data-k="' + kind + '">' + (kind === 'p' ? (from).toFixed(1) : fmt(from)) + '</span>'; }
++  function bw(key, pct, extra) { var from = S.pw[key] == null ? 0 : S.pw[key]; S.pw[key] = pct; return 'data-bw="' + esc(key) + '" data-to="' + pct + '" style="width:' + from + '%;' + (extra || '') + '"'; }
++  function sh(n) { var a = String(n || '').split(/\s+/); return a.length > 1 ? a[0].charAt(0) + '. ' + a[a.length - 1] : a[0]; }
++  function ease(t) { return 1 - Math.pow(1 - t, 3); }
++  function animate() {
++    var els = $v.querySelectorAll('[data-cu]'), bars = $v.querySelectorAll('[data-bw]'), i, t0 = new Date().getTime(), dur = 1500;
++    for (i = 0; i < bars.length; i++) bars[i].setAttribute('data-go', '1');
++    setTimeout(function () { for (var j = 0; j < bars.length; j++) bars[j].style.width = bars[j].getAttribute('data-to') + '%'; }, 60);
++    anim = []; for (i = 0; i < els.length; i++) { var f = parseFloat(els[i].getAttribute('data-from')), t = parseFloat(els[i].getAttribute('data-to')); if (f !== t) anim.push({ el: els[i], f: f, t: t, p: els[i].getAttribute('data-k') === 'p' }); else els[i].innerHTML = els[i].getAttribute('data-k') === 'p' ? t.toFixed(1) : fmt(t); }
++    var mine = anim; if (!mine.length) return;
++    (function step() { if (mine !== anim) return; var k = Math.min(1, (new Date().getTime() - t0) / dur), e = ease(k), n; for (n = 0; n < mine.length; n++) { var a = mine[n], v = a.f + (a.t - a.f) * e; a.el.innerHTML = a.p ? v.toFixed(1) : fmt(v); } if (k < 1) raf(step); })();
++  }
+ 
+-  function render() {
+-    var d = S.d; if (!d || !d.live) return;
+-    var L = d.live, top = (L.nodes[L.level] || {})[L.code] || { n: 0, N: 0, cands: [], valid: 0, turnout: null }, byId = {}, i, c, html = '';
+-    for (i = 0; i < L.cands.length; i++) byId[L.cands[i].id] = L.cands[i];
+-    var rows = (top.cands || []).slice().sort(function (a, b) { return b.v - a.v; }), max = rows.length && rows[0].v ? rows[0].v : 1;
+-    html += '<div class="abs hd"><b>' + esc(d.name) + '</b><span class="badge" style="left:' + (60 + Math.min(900, esc(d.name).length * 21)) + 'px;background:' + (d.type === 'primary' ? '#e0a800;color:#201700' : '#1f8a4c') + '">' + (d.type === 'primary' ? 'PARTY PRIMARY' : 'GENERAL ELECTION') + '</span>' + (d.state !== 'open' ? '<span class="badge" style="left:' + (60 + Math.min(900, esc(d.name).length * 21) + 300) + 'px;background:#444">' + esc(String(d.state).toUpperCase()) + '</span>' : '') + '<span class="live">&#9679; LIVE</span><span class="clk">' + clock() + '</span></div>';
+-    if (d.demo) html += '<div class="abs demo">DEMONSTRATION &middot; SIMULATED DATA &middot; NOT REAL RESULTS</div><div class="abs wm">DEMO</div>';
+-    var y0 = d.demo ? 150 : 110;
+-    html += '<div class="abs ttl" style="top:' + y0 + 'px">' + esc(L.pos) + '</div>';
+-    html += '<div class="abs sub" style="top:' + (y0 + 74) + 'px">Stations reporting <b style="color:#eef5ef">' + fmt(top.n) + ' / ' + fmt(top.N) + '</b> &nbsp;&middot;&nbsp; Turnout <b style="color:#eef5ef">' + pct(top.turnout) + '</b> &nbsp;&middot;&nbsp; Valid votes <b style="color:#eef5ef">' + fmt(top.valid) + '</b></div>';
+-    var py = y0 + 130;
+-    html += '<div class="abs panel" style="left:40px;top:' + py + 'px;width:1100px;height:' + (1000 - py) + 'px">';
+-    for (i = 0; i < rows.length && i < 7; i++) {
+-      c = byId[rows[i].id] || { n: rows[i].id, p: '' };
+-      html += '<div class="row ' + (c.own ? 'own' : '') + '" style="top:' + (20 + i * 112) + 'px"><div class="nm">' + (i === 0 && rows[i].v ? '&#128081; ' : '') + esc(c.n) + ' <small>' + esc(c.p) + '</small></div><div class="vt">' + fmt(rows[i].v) + ' &nbsp; ' + pct(rows[i].ofValid) + '</div><div class="bar"><div class="fill" style="width:' + Math.max(1, Math.round(rows[i].v / max * 100)) + '%"></div></div></div>';
+-    }
+-    if (!rows.length) html += '<div class="row" style="top:40px"><div class="nm" style="color:#9db5a3">Waiting for the first results&hellip;</div></div>';
+-    html += '</div>';
+-    var wards = [], k; for (k in (L.nodes.w || {})) if (L.nodes.w.hasOwnProperty(k)) wards.push([k, L.nodes.w[k]]);
+-    wards.sort(function (a, b) { return a[0] < b[0] ? -1 : 1; });
+-    var tl = [], lv, cd; for (lv in (L.tally || {})) for (cd in L.tally[lv]) tl.push([lv, cd, L.tally[lv][cd]]);
+-    html += '<div class="abs panel" style="left:1180px;top:' + py + 'px;width:700px;height:' + (1000 - py) + 'px"><div class="h3">' + (L.level === 'w' ? 'Result by candidate' : 'Wards') + '</div>';
+-    var wy = 60, shown = 0;
+-    for (i = 0; i < wards.length && shown < 11 && L.level !== 'w'; i++, shown++) {
+-      var wn = wards[i][1], best = (wn.cands || []).slice().sort(function (a, b) { return b.v - a.v; })[0], bc = best && best.v ? (byId[best.id] || {}).n : '-';
+-      html += '<div class="wr" style="top:' + wy + 'px">' + esc((d.names.w || {})[wards[i][0]] || wards[i][0]) + ' <i>' + wn.n + '/' + wn.N + ' &middot; ' + esc(bc) + ' ' + (best && best.v ? pct(best.ofValid) : '') + '</i></div>'; wy += 46;
++  /* ---------- pieces ---------- */
++  function msg(html, cls) { $v.innerHTML = '<div class="abs hd"><div class="logo">DCP</div><b>Live results</b><span class="clk">' + clock() + '</span></div><div class="abs msg ' + (cls || '') + '">' + html + '</div>'; anim = []; }
++  function nameOf(d, lv, cd) { return lv === 'n' ? 'Kenya' : (d.names[lv] && d.names[lv][cd]) || cd; }
++  function rowsOf(node) { return (node.cands || []).slice().sort(function (a, b) { return b.v - a.v; }); }
++  function candRows(d, L, top, x, y, w, h) {
++    var rows = rowsOf(top), n = Math.min(rows.length, 8), rh = Math.min(104, Math.floor((h - 12) / Math.max(1, n))), big = rh >= 84, byId = {}, i, c, html = '', idx = {};
++    for (i = 0; i < L.cands.length; i++) { byId[L.cands[i].id] = L.cands[i]; idx[L.cands[i].id] = i; }
++    var max = rows.length && rows[0].v ? rows[0].v : 1;
++    for (i = 0; i < n; i++) {
++      c = byId[rows[i].id] || { n: rows[i].id, p: '' }; var col = COL[idx[rows[i].id] % COL.length], win = top.win === rows[i].id, lead = !top.win && i === 0 && rows[i].v > 0, key = L.r + '|' + rows[i].id, fs = big ? 40 : 30, av = big ? 64 : 46;
++      html += '<div class="row' + (win ? ' win' : '') + '" style="top:' + (6 + i * rh) + 'px;height:' + (rh - 8) + 'px"><div class="rk" style="top:' + (big ? 24 : 12) + 'px">' + (i + 1) + '</div><div class="av" style="top:' + (big ? 10 : 5) + 'px;width:' + av + 'px;height:' + av + 'px;line-height:' + av + 'px;font-size:' + (big ? 26 : 19) + 'px;background:' + col + '">' + esc(ini(c.n)) + '</div>' +
++        '<div class="nm" style="top:' + (big ? 8 : 3) + 'px;font-size:' + fs + 'px;width:' + (w - 560) + 'px">' + esc(c.n) + (c.p ? '<small style="font-size:' + (fs - 16) + 'px">' + esc(c.p) + '</small>' : '') + (win ? '<span class="tag w">' + (top.final ? 'WINNER' : 'WINNER &middot; DECIDED') + '</span>' : lead ? '<span class="tag l">LEADING</span>' : '') + '</div>' +
++        '<div class="vt" style="top:' + (big ? 6 : 2) + 'px;font-size:' + (fs + 4) + 'px">' + cu(key + '|v', rows[i].v, 'n') + '</div><div class="pc" style="top:' + (big ? 10 : 4) + 'px;font-size:' + (fs - 6) + 'px">' + cu(key + '|p', (rows[i].ofValid || 0) * 100, 'p') + '%</div>' +
++        '<div class="bar" style="top:' + (big ? 62 : 46) + 'px;height:' + (big ? 16 : 11) + 'px"><div class="fill" ' + bw(key, Math.max(rows[i].v ? 1 : 0, Math.round(rows[i].v / max * 100)), 'background:' + col) + '></div></div></div>';
+     }
++    if (!rows.length) html = '<div class="row" style="top:30px;height:80px"><div class="nm" style="left:30px;top:16px;font-size:34px;color:#94a3b8">Waiting for the first results&hellip;</div></div>';
++    return html;
++  }
++  function chip(x, w, label, inner, bar) { return '<div class="abs glass chip" style="left:' + x + 'px;width:' + w + 'px;top:CHIPY"><div class="l">' + label + '</div><div class="v">' + inner + '</div>' + (bar || '') + '</div>'; }
++  function rightPanel(d, L, top, x, y, w, h) {
++    var html = '', i, ch = CHILD[L.level], list = [], k, tl = [], lv, cd, wy = 62;
++    if (ch && L.nodes[ch]) for (k in L.nodes[ch]) if (L.nodes[ch].hasOwnProperty(k)) list.push([k, L.nodes[ch][k]]);
++    list.sort(function (a, b) { var na = nameOf(d, ch, a[0]), nb = nameOf(d, ch, b[0]); return na < nb ? -1 : 1; });
++    for (lv in (L.tally || {})) for (cd in L.tally[lv]) tl.push([lv, cd, L.tally[lv][cd]]);
++    var tlh = tl.length ? Math.min(3, tl.length) * 40 + 54 : 0, avail = h - 70 - tlh, rows = Math.max(1, Math.floor(avail / 48)), idx = {};
++    for (i = 0; i < L.cands.length; i++) idx[L.cands[i].id] = L.cands[i];
++    html += '<div class="h3">' + (ch ? CHN[ch] : 'Latest results') + '</div>';
++    if (ch) {
++      for (i = 0; i < list.length && i < rows; i++) {
++        var nd = list[i][1], best = rowsOf(nd)[0], bc = best && best.v ? idx[best.id] : null, pct = nd.N ? Math.round(nd.n / nd.N * 100) : 0;
++        html += '<div class="cr" style="top:' + wy + 'px"><div class="n">' + esc(nameOf(d, ch, list[i][0])) + '</div><div class="m"><div class="fill" ' + bw(L.r + '|g|' + list[i][0], pct) + '></div></div><div class="t">' + (bc ? (nd.win ? '<span class="ok">&#10003;</span> ' : '') + '<b>' + esc(sh(bc.n)) + '</b> ' + p1(best.ofValid) + '%' : '<span style="color:#64748b">no results</span>') + '</div></div>'; wy += 48;
++      }
++      if (list.length > rows) html += '<div class="cr" style="top:' + wy + 'px;color:#64748b;font-size:22px">+ ' + (list.length - rows) + ' more</div>';
++    } else { var fd = L.feed || []; for (i = 0; i < fd.length && i < rows; i++) { html += '<div class="cr" style="top:' + wy + 'px"><div class="t" style="left:0;width:620px">' + esc(fd[i].p) + '</div></div>'; wy += 48; } }
+     if (tl.length) {
+-      html += '<div class="h3" style="top:' + (wy + 14) + 'px">Tally officers vs stations</div>'; wy += 66;
+-      for (i = 0; i < tl.length && i < 4; i++) { var t = tl[i][2], nm = tl[i][0] === 'w' ? (d.names.w || {})[tl[i][1]] || tl[i][1] : 'Constituency ' + ((d.names.c || {})[tl[i][1]] || tl[i][1]); html += '<div class="wr" style="top:' + wy + 'px">' + esc(nm) + ' <i class="' + (t.diff && t.diff.match ? 'ok' : 'bad') + '">' + (t.diff && t.diff.match ? 'matches' : 'differs by ' + fmt(Math.abs(t.diff ? t.diff.valid : 0)) + ' votes') + (t.partial ? ' (partial)' : '') + '</i></div>'; wy += 46; }
++      var ty = h - tlh + 6; html += '<div class="h3" style="top:' + ty + 'px;font-size:21px">Tally officers vs stations</div>';
++      for (i = 0; i < tl.length && i < 3; i++) { var t = tl[i][2], ok = t.diff && t.diff.match, nm = tl[i][0] === 'w' ? nameOf(d, 'w', tl[i][1]) : nameOf(d, 'c', tl[i][1]); html += '<div class="cr" style="top:' + (ty + 46 + i * 40) + 'px;height:36px;font-size:23px"><div class="n" style="width:260px">' + esc(nm) + '</div><div class="t" style="left:280px;width:360px"><span class="' + (ok ? 'ok' : 'bad') + '">' + (ok ? '&#10003; matches' : '&#9888; differs by ' + fmt(Math.abs(t.diff ? t.diff.valid : 0))) + '</span>' + (t.partial ? ' <span style="color:#64748b">partial</span>' : '') + '</div></div>'; }
+     }
+-    html += '</div>';
+-    var fd = (L.feed || []), ft = ''; for (i = 0; i < fd.length && i < 6; i++) ft += (i ? ' &#9679; ' : '') + esc(fd[i].p);
+-    html += '<div class="abs dots">' + (d.races.length > 1 && !d.pinned ? (function () { var s = ''; for (var j = 0; j < d.races.length; j++) s += d.races[j].r === d.r ? '&#9679; ' : '&#9675; '; return s; })() : '') + '</div>';
+-    html += '<div class="abs tk">&nbsp;Ledger #' + fmt(L.head && L.head.seq) + ' &middot; ' + esc(String((L.head && L.head.hash) || '').slice(0, 16)) + ' &nbsp;&#9679;&nbsp; ' + ft + '</div>';
+-    $v.innerHTML = html;
++    return html;
++  }
++  function underHTML(d) {
++    var u = d.under || [], per = 4, pages = Math.ceil(u.length / per), pg = pages ? S.page % pages : 0, i, html = '', lvName = u.length ? LVN[u[0].lv] : '';
++    var title = u.length ? (u[0].lv === 'w' ? 'MCA races' : u[0].lv === 'c' ? 'MP races' : u[0].lv === 'k' ? 'Governor races' : '') : '';
++    html += '<div class="abs" style="left:42px;top:0;font-size:25px;font-weight:800;color:#94a3b8;text-transform:uppercase;letter-spacing:3px">' + esc(title) + (pages > 1 ? ' &nbsp;<span style="color:#64748b;letter-spacing:1px">' + (pg + 1) + ' / ' + pages + '</span>' : '') + '</div>';
++    for (i = pg * per; i < u.length && i < pg * per + per; i++) {
++      var x = u[i], t = x.top[0] || {}, has = t.v > 0, j = i - pg * per, key = 'u|' + x.r + '|' + t.id;
++      html += '<div class="abs glass uc' + (x.win ? ' win' : '') + '" style="left:' + (40 + j * 465) + 'px;width:445px;top:44px"><div class="p">' + esc(nameOf(d, x.lv, x.cd)) + '</div><div class="q">' + x.n + '/' + x.N + ' stations</div><div class="w">' + (has ? (x.win ? '<span class="ok">&#10003;</span> ' : '') + esc(t.n) + (t.p ? '<small>' + esc(t.p) + '</small>' : '') : '<span style="color:#64748b;font-size:26px">Awaiting results</span>') + '</div>' + (has ? '<div class="g">' + fmt(t.v) + ' votes' + (x.top[1] ? ' &middot; next ' + p1(x.top[1].ofValid) + '%' : '') + '</div><div class="x">' + cu(key, (t.ofValid || 0) * 100, 'p') + '%</div><div class="bar"><div class="fill" ' + bw(key, Math.round((t.ofValid || 0) * 100), 'background:' + (x.win ? '#f5c518' : '#38bdf8')) + '></div></div>' : '') + '</div>';
++    }
++    return html;
+   }
+ 
+-  function post(body, cb) {
+-    var x = new XMLHttpRequest(); x.open('POST', '/api/screen/poll', true); x.timeout = 20000; x.setRequestHeader('Content-Type', 'application/json');
+-    x.onreadystatechange = function () { if (x.readyState !== 4) return; var j = null; try { j = JSON.parse(x.responseText); } catch (e) { /* not json */ } cb(x.status, j); };
+-    x.ontimeout = function () { cb(0, null); }; x.onerror = function () { cb(0, null); }; x.send(JSON.stringify(body));
++  function render() {
++    var d = S.d, L = d.live, o = d.demo ? 40 : 0, top = (L.nodes[L.level] || {})[L.code] || { n: 0, N: 0, cands: [], valid: 0, turnout: null, regAll: 0, reg: 0 }, html = '', nm = esc(d.name), bx = 130 + Math.min(900, nm.length * 20), hasUnder = !!(d.under && d.under.length);
++    html += '<div class="abs hd"><div class="logo">DCP</div><b>' + nm + '</b><span class="badge" style="left:' + bx + 'px;background:' + (d.type === 'primary' ? '#f5c518;color:#1a1400' : '#16a34a') + '">' + (d.type === 'primary' ? 'PARTY PRIMARY' : 'GENERAL ELECTION') + '</span>' + (d.state !== 'open' ? '<span class="badge" style="left:' + (bx + 290) + 'px;background:#475569">' + esc(String(d.state).toUpperCase()) + '</span>' : '') + '<span class="live"><i></i>LIVE</span><span class="clk">' + clock() + '</span></div>';
++    if (d.demo) html += '<div class="abs demo">DEMONSTRATION &middot; SIMULATED DATA &middot; NOT REAL RESULTS</div><div class="abs wm">DEMO</div>';
++    var ty = o + 100, cy = o + 214, py = o + 322, underY = 806, ph = (hasUnder ? underY - 16 : 1018) - py, pw = 1150, rx = 1220;
++    html += '<div class="abs ttl" style="top:' + ty + 'px">' + esc(L.pos) + '</div><div class="abs sub" style="top:' + (ty + 70) + 'px">' + LVN[L.level] + ' &middot; ' + esc(nameOf(d, L.level, L.code)) + '</div>';
++    if (top.win) { var wc; for (var q = 0; q < L.cands.length; q++) if (L.cands[q].id === top.win) wc = L.cands[q]; if (wc) html += '<div class="ban" style="top:' + (ty + 6) + 'px">&#9733; ' + esc(wc.n) + ' WINS<small>' + (top.final ? 'FINAL COUNT' : 'CANNOT BE CAUGHT') + '</small></div>'; }
++    var rep = top.N ? Math.round(top.n / top.N * 100) : 0, key = L.r + '|';
++    html += chip(40, 330, 'Stations reporting', cu(key + 'n', top.n, 'n') + ' <small>/ ' + fmt(top.N) + '</small>', '<div class="pbar"><div class="fill" ' + bw(key + 'rep', rep) + '></div></div>').replace('CHIPY', cy + 'px');
++    html += chip(386, 250, 'Turnout', cu(key + 't', (top.turnout || 0) * 100, 'p') + '<small>%</small>').replace('CHIPY', cy + 'px');
++    html += chip(652, 270, 'Valid votes', cu(key + 'val', top.valid, 'n')).replace('CHIPY', cy + 'px');
++    html += chip(938, 252, 'Registered', cu(key + 'reg', top.regAll || top.reg, 'n')).replace('CHIPY', cy + 'px');
++    html += '<div class="abs glass" style="left:40px;top:' + py + 'px;width:' + pw + 'px;height:' + ph + 'px;overflow:hidden">' + candRows(d, L, top, 0, 0, pw, ph) + '</div>';
++    html += '<div class="abs glass" style="left:' + rx + 'px;top:' + (cy) + 'px;width:660px;height:' + ((hasUnder ? underY - 16 : 1018) - cy) + 'px;overflow:hidden">' + rightPanel(d, L, top, 0, 0, 660, (hasUnder ? underY - 16 : 1018) - cy) + '</div>';
++    html += '<div id="under" class="abs" style="left:0;top:' + underY + 'px;width:1920px;height:220px">' + (hasUnder ? underHTML(d) : '') + '</div>';
++    var fd = L.feed || [], ft = '', i; for (i = 0; i < fd.length && i < 8; i++) ft += (i ? '  &#9679;  ' : '') + esc(fd[i].p);
++    html += '<div class="abs tk"><div>Ledger #' + fmt(L.head && L.head.seq) + ' &middot; ' + esc(String((L.head && L.head.hash) || '').slice(0, 16)) + '  &#9679;  ' + ft + '</div></div>';
++    var fresh = S.key !== L.r; S.key = L.r;
++    $v.innerHTML = '<div class="' + (fresh ? 'fadein' : '') + '">' + html + '</div>'; animate();
+   }
++
++  /* ---------- talking to the server ---------- */
++  function post(body, cb) { var x = new XMLHttpRequest(); x.open('POST', '/api/screen/poll', true); x.timeout = 20000; x.setRequestHeader('Content-Type', 'application/json'); x.onreadystatechange = function () { if (x.readyState !== 4) return; var j = null; try { j = JSON.parse(x.responseText); } catch (e) { /* not json */ } cb(x.status, j); }; x.ontimeout = function () { cb(0, null); }; x.onerror = function () { cb(0, null); }; x.send(JSON.stringify(body)); }
+   function later(ms) { clearTimeout(S.t); if (!S.stop) S.t = setTimeout(tick, ms); }
+   function tick() {
+-    var body = { k: S.k, s: S.sid, seq: S.seq, r: S.r, e: S.e, st: S.st };
+-    post(body, function (code, j) {
++    post({ k: S.k, s: S.sid, seq: S.seq, r: S.r, e: S.e, st: S.st, cv: S.cv }, function (code, j) {
+       if (code === 200 && j) {
+         S.wait = 5000; S.bad = 0;
+-        if (j.empty) { msg('No election is open yet.<br><span style="font-size:36px;color:#9db5a3">This screen will start by itself.</span>'); return later(8000); }
+-        if (!j.same) { S.d = j; S.seq = j.seq; S.r = j.r; S.e = j.e; S.st = j.state; render(); }
++        if (j.empty) { msg('No election is open yet.<small>This screen will start by itself.</small>'); S.cv = j.cv; return later(8000); }
++        if (j.hold) { S.cv = j.cv; S.seq = -1; msg('<span style="font-size:120px;font-weight:900;color:#f5c518;letter-spacing:6px">DCP</span><small>Results will appear shortly</small>'); return later(S.wait); }
++        if (j.blocked) { S.cv = j.cv; S.seq = -1; msg(esc(j.blocked) + '<small>Waiting for HQ</small>'); return later(S.wait); }
++        if (!j.same) { S.d = j; S.seq = j.seq; S.r = j.r; S.e = j.e; S.st = j.state; S.cv = j.cv; render(); }
+         else { var c = document.querySelector('.clk'); if (c) c.innerHTML = clock(); }
+         return later(S.wait);
+       }
+       var cd = j && j.error && j.error.code;
+-      if (code === 403 || (code === 404)) { S.stop = true; return msg(cd === 'EXPIRED' ? 'This link has expired.' : cd === 'REVOKED' ? 'This link has been switched off.' : 'This link is not valid.', 'bad'); }
+-      if (code === 409) { msg('Another screen is already showing this link.<br><span style="font-size:36px;color:#9db5a3">Waiting for a free seat&hellip;</span>'); return later(6000); }
++      if (code === 403 || code === 404) { S.stop = true; return msg(cd === 'EXPIRED' ? 'This link has expired.' : cd === 'REVOKED' ? 'This link has been switched off.' : 'This link is not valid.', 'bad'); }
++      if (code === 409) { msg('Another screen is already showing this link.<small>Waiting for a free seat&hellip;</small>'); return later(6000); }
+       if (code === 429) { S.wait = Math.min(30000, S.wait * 2); return later(S.wait); }
+-      if (code === 503 && cd === 'LOCKDOWN') { msg('Results are paused by HQ.'); return later(15000); }
++      if (code === 503) { msg('Results are paused by HQ.'); return later(15000); }
+       S.bad++; S.wait = Math.min(30000, 5000 + S.bad * 5000); if (!S.d) msg('Connecting&hellip;'); else { var c2 = document.querySelector('.clk'); if (c2) c2.innerHTML = '&#9888; reconnecting'; }
+       later(S.wait);
+     });
+   }
+-  function rotate() {   // next race every 15 s unless HQ pinned one
+-    if (!S.d || S.d.pinned || !S.d.races || S.d.races.length < 2) return;
+-    var i = 0, j; for (j = 0; j < S.d.races.length; j++) if (S.d.races[j].r === S.r) i = j;
+-    S.r = S.d.races[(i + 1) % S.d.races.length].r; S.seq = -1; later(0);
+-  }
++  setInterval(function () { if (!S.d || !S.d.under || S.d.under.length <= 4) return; S.page++; var u = document.getElementById('under'); if (u) { u.innerHTML = underHTML(S.d); animate(); } }, 8000);
+   function full() { var e = document.documentElement, f = e.requestFullscreen || e.webkitRequestFullscreen || e.mozRequestFullScreen || e.msRequestFullscreen; try { if (f) f.call(e); } catch (x) { /* TV browsers may refuse */ } }
+   var idle = 0; function wake() { document.body.className = ''; clearTimeout(idle); idle = setTimeout(function () { document.body.className = 'idle'; }, 3000); }
+-  document.onmousemove = wake; document.onclick = full; document.onkeydown = function (ev) { if ((ev.keyCode || ev.which) === 13 || (ev.keyCode || ev.which) === 70) full(); };
++  document.onmousemove = wake; document.onclick = full; document.onkeydown = function (ev) { var k = ev.keyCode || ev.which; if (k === 13 || k === 70) full(); };
+   try { if (navigator.wakeLock) navigator.wakeLock.request('screen').catch(function () { }); } catch (x) { /* optional */ }
+   setInterval(function () { var c = document.querySelector('.clk'); if (c && S.d) c.innerHTML = clock(); }, 20000);
+-  if (!S.k) { S.stop = true; msg('Open the link HQ gave you.<br><span style="font-size:36px;color:#9db5a3">It ends with #k=&hellip;</span>', 'bad'); }
+-  else { msg('Connecting&hellip;'); tick(); setInterval(rotate, ROT_MS); }
++  if (!S.k) { S.stop = true; msg('Open the link HQ gave you.<small>It ends with #k=&hellip;</small>', 'bad'); } else { msg('Connecting&hellip;'); tick(); }
+ })();
+diff --git a/web/public/js/ui-results.js b/web/public/js/ui-results.js
+index 976621b..fb46e52 100644
+--- a/web/public/js/ui-results.js
++++ b/web/public/js/ui-results.js
+@@ -170,7 +170,7 @@
+   const scrCardHTML = () => sec('Big screens (TV, projector, HDMI laptop)', `
+     <div class="note">A screen link is secret, shows <b>one device at a time</b>, and only ever shows results. Cable: open the link on a laptop wired to the TV. Wireless: send the link to the TV's browser. Kick the device, switch the link off, or get a fresh link at any time.</div>
+     <div class="row mt">${inp('sc_nm', 'screen name', 12)}<select id="sc_e"><option value="">Auto: latest open election</option></select>${inp('sc_r', 'pin one race (blank = rotate)', 14)}${nv('sc_h', 'Valid hours', 24, 3)}<button class="btn pri" data-act="scNew">Create link</button></div>
+-    <div id="rsl" class="mt"></div><div id="rsc" class="mt mut">Loading…</div>`);
++    <div id="rsl" class="mt"></div><div id="rsp" class="mt"></div><div id="rsc" class="mt mut">Loading…</div>`);
+   function showLink(r) {
+     sc.tok[r.id] = r.token; const l = link(r.token);
+     $('#rsl').innerHTML = `<div class="note g"><b>Link (shown once):</b><br><code style="word-break:break-all;font-size:1.05em">${esc(l)}</code><div class="row mt"><button class="btn pri" data-act="scCopy" data-id="${r.id}">Copy link</button><button class="btn" data-act="scOpen" data-id="${r.id}">Open here (HDMI / cable)</button></div><div class="mut">Valid ${r.hours} h. Lost it? Press “New link” on the row below.</div></div>`;
+@@ -180,10 +180,21 @@
+     try {
+       const [l, el] = await Promise.all([api('/root/screen', { action: 'list' }), api('/admin/results/election', { action: 'list' })]); const sel = $('#sc_e');
+       if (sel && sel.options.length < 2) el.rows.forEach(x => { const o = document.createElement('option'); o.value = x.e; o.textContent = `${x.e} · ${x.name}`; sel.appendChild(o); });
+-      $('#rsc').innerHTML = l.rows.length ? l.rows.map(x => `<div class="rank" style="grid-template-columns:1fr auto"><span><b>${esc(x.nm)}</b> ${chip(x.st === 'active' ? (x.inUse ? 'IN USE' : 'READY') : x.st.toUpperCase(), x.st === 'active' ? 'ok' : 'bad')} <small class="mut">${esc(x.e || 'auto')}${x.r ? ' · ' + esc(x.r) : ''} · until ${new Date(x.exp).toLocaleString('en-KE', { dateStyle: 'short', timeStyle: 'short' })}</small></span><span>
+-        ${sc.tok[x.id] && x.st === 'active' ? `<button class="btn" data-act="scCopy" data-id="${x.id}">Copy</button><button class="btn" data-act="scOpen" data-id="${x.id}">Open here</button>` : ''}${x.st === 'active' ? `<button class="btn" data-act="scSet" data-id="${x.id}">Switch</button><button class="btn" data-act="scKick" data-id="${x.id}">Kick device</button><button class="btn" data-act="scNewLink" data-id="${x.id}">New link</button><button class="btn" data-act="scRevoke" data-id="${x.id}">Switch off</button>` : ''}</span></div>`).join('') + '<div class="mt"><button class="btn" data-act="scPurge">remove old links</button></div>' : 'No screen links yet.';
++      $('#rsp').innerHTML = `<div class="card"><b>Positions streaming (everywhere)</b><div class="mut">Untick a position to stop building and serving it on every big screen and the public live pages: saves cost. Result entry carries on as normal.</div><div class="row mt">${l.positions.map(p => `<label class="mut"><input type="checkbox" class="posck" data-k="${p.k}" ${l.off[p.k] ? '' : 'checked'}> ${esc(p.label)}</label>`).join('')}<button class="btn pri" data-act="posSave">Save</button></div></div>`;
++      const ctl = x => { const rs = l.races[x.eff] || []; return `<div class="row mt"><label class="mut">Show <select data-change="scRace" data-id="${x.id}"><option value="">Auto: by importance, rotating</option>${rs.map(r => `<option value="${esc(r.r)}" ${x.r === r.r ? 'selected' : ''}>${esc(r.pos)}${r.off ? ' (switched off)' : ''}</option>`).join('')}</select></label>
++        <label class="mut"><input type="checkbox" data-act="scUnder" data-id="${x.id}" ${x.u ? 'checked' : ''}> Lower races below (MP under Governor, MCAs under MP)</label>
++        <label class="mut">Change every <select data-change="scSec" data-id="${x.id}">${[10, 15, 20, 30, 45, 60].map(n => `<option value="${n}" ${x.sec === n ? 'selected' : ''}>${n}s</option>`).join('')}</select></label>
++        <button class="btn ${x.hold ? 'pri' : ''}" data-act="scHold" data-id="${x.id}" data-h="${x.hold ? 0 : 1}">${x.hold ? 'Standby ON: show results' : 'Standby screen'}</button></div>`; };
++      $('#rsc').innerHTML = l.rows.length ? l.rows.map(x => `<div class="card mb"><div class="rank" style="grid-template-columns:1fr auto"><span><b>${esc(x.nm)}</b> ${chip(x.st === 'active' ? (x.inUse ? 'IN USE' : 'READY') : x.st.toUpperCase(), x.st === 'active' ? 'ok' : 'bad')} <small class="mut">${esc(x.e || 'auto: latest open election')} · until ${new Date(x.exp).toLocaleString('en-KE', { dateStyle: 'short', timeStyle: 'short' })}</small></span><span>
++        ${sc.tok[x.id] && x.st === 'active' ? `<button class="btn" data-act="scCopy" data-id="${x.id}">Copy</button><button class="btn" data-act="scOpen" data-id="${x.id}">Open here</button>` : ''}${x.st === 'active' ? `<button class="btn" data-act="scKick" data-id="${x.id}">Kick device</button><button class="btn" data-act="scNewLink" data-id="${x.id}">New link</button><button class="btn" data-act="scRevoke" data-id="${x.id}">Switch off</button>` : ''}</span></div>${x.st === 'active' ? ctl(x) : ''}</div>`).join('') + '<div class="mt"><button class="btn" data-act="scPurge">remove old links</button></div>' : 'No screen links yet.';
+     } catch (e) { $('#rsc').innerHTML = `<div class="note r">${esc(e.message)}</div>`; }
+   }
++  const scSet = (id, o, m) => run(async () => { await api('/root/screen', { action: 'set', id, ...o }); scrLoad(); }, m || 'Screen updated within a few seconds');
++  D.act('scRace', el => scSet(el.dataset.id, { r: el.value }));
++  D.act('scSec', el => scSet(el.dataset.id, { sec: Number(el.value) }));
++  D.act('scUnder', el => scSet(el.dataset.id, { u: el.checked }));
++  D.act('scHold', el => scSet(el.dataset.id, { hold: el.dataset.h === '1' }));
++  D.act('posSave', () => run(async () => { const off = [...document.querySelectorAll('.posck')].filter(x => !x.checked).map(x => x.dataset.k); await api('/root/screen', { action: 'posOff', off }); scrLoad(); }, 'Saved: switched-off positions stop streaming within seconds'));
+   const copy = t => (navigator.clipboard && navigator.clipboard.writeText ? navigator.clipboard.writeText(t).then(() => D.toast('Link copied')).catch(() => prompt('Copy this link', t)) : prompt('Copy this link', t));
+   D.act('scNew', () => run(async () => { const r = await api('/root/screen', { action: 'create', nm: val('sc_nm'), e: val('sc_e'), r: val('sc_r').trim(), hours: Number(val('sc_h')) || 24 }); showLink(r); scrLoad(); }));
+   D.act('scCopy', el => copy(link(sc.tok[el.dataset.id])));
+@@ -191,7 +202,6 @@
+   D.act('scKick', el => run(async () => { await api('/root/screen', { action: 'kick', id: el.dataset.id }); scrLoad(); }, 'Device kicked: the next device can take the seat'));
+   D.act('scRevoke', el => { if (!confirm('Switch this link off for good? The screen goes blank on its next refresh.')) return; run(async () => { await api('/root/screen', { action: 'revoke', id: el.dataset.id }); delete sc.tok[el.dataset.id]; scrLoad(); }, 'Link switched off'); });
+   D.act('scNewLink', el => run(async () => { const r = await api('/root/screen', { action: 'rotate', id: el.dataset.id }); delete sc.tok[el.dataset.id]; showLink(r); scrLoad(); }, 'Old link is dead; new link below'));
+-  D.act('scSet', el => { const e = prompt('Election id to show (blank = latest open election)'); if (e === null) return; const r = prompt('Pin one race id (blank = rotate through all races)'); if (r === null) return; run(async () => { await api('/root/screen', { action: 'set', id: el.dataset.id, e: e.trim(), r: r.trim() }); scrLoad(); }, 'Screen updated'); });
+   D.act('scPurge', () => run(async () => { await api('/root/screen', { action: 'purge' }); scrLoad(); }));
+ 
+   /* ================= big screen ================= */
+diff --git a/web/public/screen.html b/web/public/screen.html
+index 6be1c88..3a5b602 100644
+--- a/web/public/screen.html
++++ b/web/public/screen.html
+@@ -7,34 +7,68 @@
+ <meta name="referrer" content="no-referrer">
+ <title>Live results</title>
+ <style>
+-html,body{margin:0;padding:0;height:100%;background:#070b09;overflow:hidden;font-family:Arial,Helvetica,sans-serif;color:#eef5ef}
++html,body{margin:0;padding:0;height:100%;background:#04070d;overflow:hidden;font-family:"Segoe UI",Roboto,Arial,Helvetica,sans-serif;color:#f1f5f9}
+ body.idle{cursor:none}
+-#stage{position:absolute;left:0;top:0;width:1920px;height:1080px;-webkit-transform-origin:0 0;transform-origin:0 0;background:#070b09}
++#stage{position:absolute;left:0;top:0;width:1920px;height:1080px;-webkit-transform-origin:0 0;transform-origin:0 0;background:#07101d;background:-webkit-radial-gradient(15% 0%,ellipse,#12304f 0%,#07101d 55%,#04070d 100%);background:radial-gradient(ellipse at 15% 0%,#12304f 0%,#07101d 55%,#04070d 100%);overflow:hidden}
+ .abs{position:absolute}
+-.hd{left:0;top:0;width:1920px;height:84px;background:#0e1512;border-bottom:3px solid #1f8a4c}
+-.hd b{position:absolute;left:40px;top:20px;font-size:38px;white-space:nowrap}
+-.badge{position:absolute;top:24px;padding:6px 16px;border-radius:8px;font-size:24px;font-weight:bold;white-space:nowrap}
+-.live{position:absolute;right:230px;top:22px;font-size:34px;font-weight:bold;color:#ff4d4d}
+-.clk{position:absolute;right:40px;top:22px;font-size:36px;color:#9db5a3}
+-.demo{left:0;top:84px;width:1920px;height:44px;background:#e0a800;color:#201700;text-align:center;font-size:28px;line-height:44px;font-weight:bold;letter-spacing:2px}
+-.ttl{left:40px;font-size:60px;font-weight:bold;white-space:nowrap}
+-.sub{left:40px;font-size:30px;color:#9db5a3;white-space:nowrap}
+-.panel{background:#0e1512;border:2px solid #1c2b22;border-radius:16px}
+-.row{position:absolute;left:24px;width:1052px;height:96px}
+-.nm{position:absolute;left:0;top:0;font-size:38px;font-weight:bold;white-space:nowrap;width:760px;overflow:hidden}
+-.nm small{font-size:24px;color:#9db5a3;font-weight:normal}
+-.vt{position:absolute;right:0;top:0;font-size:38px;font-weight:bold;white-space:nowrap}
+-.bar{position:absolute;left:0;top:54px;height:30px;width:1052px;background:#16221b;border-radius:15px}
+-.fill{height:30px;border-radius:15px;background:#3b82f6}
+-.own .fill{background:#e0a800}
+-.wr{position:absolute;left:20px;width:640px;height:44px;font-size:28px;white-space:nowrap;overflow:hidden}
+-.wr i{font-style:normal;color:#9db5a3;font-size:24px}
+-.h3{position:absolute;left:20px;top:12px;font-size:30px;font-weight:bold;color:#9db5a3}
+-.tk{left:0;top:1030px;width:1920px;height:50px;background:#0e1512;border-top:2px solid #1c2b22;font-size:24px;line-height:50px;color:#9db5a3;white-space:nowrap;overflow:hidden}
+-.msg{left:0;top:420px;width:1920px;text-align:center;font-size:56px;line-height:80px;color:#cfe3d4}
+-.ok{color:#4ade80}.bad{color:#ff6b6b}
+-.dots{left:0;top:1000px;width:1920px;text-align:center;font-size:28px;color:#3a4a40}
+-.wm{left:0;top:470px;width:1920px;text-align:center;font-size:180px;font-weight:bold;color:rgba(224,168,0,.07);-webkit-transform:rotate(-12deg);transform:rotate(-12deg);letter-spacing:20px}
++.glass{background:rgba(255,255,255,.055);border:1px solid rgba(255,255,255,.10);border-radius:22px;-webkit-box-sizing:border-box;box-sizing:border-box}
++.hd{left:0;top:0;width:1920px;height:84px;background:rgba(5,10,20,.75);border-bottom:2px solid rgba(255,255,255,.08)}
++.logo{position:absolute;left:36px;top:14px;width:56px;height:56px;border-radius:16px;background:#f5c518;color:#1a1400;font-weight:900;font-size:24px;line-height:56px;text-align:center;letter-spacing:-1px}
++.hd b{position:absolute;left:112px;top:18px;font-size:36px;white-space:nowrap;letter-spacing:.3px}
++.badge{position:absolute;top:22px;padding:5px 16px;border-radius:30px;font-size:22px;font-weight:700;white-space:nowrap;letter-spacing:1px}
++.live{position:absolute;right:210px;top:22px;font-size:30px;font-weight:800;color:#ff5a5a;letter-spacing:2px}
++.live i{display:inline-block;width:16px;height:16px;border-radius:50%;background:#ff3b3b;margin-right:10px;-webkit-animation:pulse 1.4s infinite;animation:pulse 1.4s infinite}
++.clk{position:absolute;right:36px;top:20px;font-size:36px;color:#94a3b8;font-variant-numeric:tabular-nums}
++.demo{left:0;top:84px;width:1920px;height:40px;background:#f5c518;color:#1a1400;text-align:center;font-size:25px;line-height:40px;font-weight:800;letter-spacing:3px}
++.wm{left:0;top:430px;width:1920px;text-align:center;font-size:200px;font-weight:900;color:rgba(245,197,24,.05);-webkit-transform:rotate(-10deg);transform:rotate(-10deg);letter-spacing:24px}
++.ttl{left:40px;font-size:58px;font-weight:800;white-space:nowrap;letter-spacing:-.5px}
++.sub{left:42px;font-size:27px;color:#94a3b8;white-space:nowrap;text-transform:uppercase;letter-spacing:3px}
++.ban{position:absolute;right:710px;height:64px;padding:0 28px;border-radius:32px;background:#f5c518;color:#1a1400;font-size:32px;font-weight:900;line-height:64px;white-space:nowrap;-webkit-animation:pop .8s;animation:pop .8s}
++.ban small{font-size:19px;font-weight:700;margin-left:12px;opacity:.75}
++.chip{top:0;height:96px}
++.chip .l{position:absolute;left:20px;top:10px;font-size:20px;color:#94a3b8;text-transform:uppercase;letter-spacing:2px}
++.chip .v{position:absolute;left:20px;top:30px;font-size:38px;font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap}
++.chip .v small{font-size:24px;color:#94a3b8;font-weight:600}
++.pbar{position:absolute;left:20px;right:20px;bottom:8px;height:6px;border-radius:3px;background:rgba(255,255,255,.1)}
++.pbar .fill{background:#38bdf8}
++.row{position:absolute;left:20px;right:20px;-webkit-box-sizing:border-box;box-sizing:border-box;border-radius:18px;border:2px solid transparent}
++.row.win{border-color:#f5c518;background:rgba(245,197,24,.09);-webkit-box-shadow:0 0 34px rgba(245,197,24,.35);box-shadow:0 0 34px rgba(245,197,24,.35)}
++.rk{position:absolute;left:12px;font-size:30px;font-weight:800;color:#64748b;width:34px;text-align:center}
++.av{position:absolute;left:60px;border-radius:50%;color:#fff;font-weight:800;text-align:center}
++.nm{position:absolute;left:140px;white-space:nowrap;overflow:hidden;font-weight:700}
++.nm small{color:#94a3b8;font-weight:600;margin-left:10px}
++.tag{display:inline-block;margin-left:12px;padding:2px 14px;border-radius:20px;font-size:.55em;font-weight:900;vertical-align:middle;letter-spacing:1px}
++.tag.w{background:#f5c518;color:#1a1400}.tag.l{background:rgba(56,189,248,.2);color:#7dd3fc}
++.vt{position:absolute;right:210px;text-align:right;font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap}
++.pc{position:absolute;right:18px;text-align:right;font-weight:800;color:#e2e8f0;font-variant-numeric:tabular-nums;white-space:nowrap}
++.bar{position:absolute;left:140px;right:18px;border-radius:10px;background:rgba(255,255,255,.08);overflow:hidden}
++.fill{height:100%;border-radius:inherit;-webkit-transition:width 1.4s cubic-bezier(.2,.8,.2,1);transition:width 1.4s cubic-bezier(.2,.8,.2,1)}
++.h3{position:absolute;left:24px;top:16px;font-size:26px;font-weight:800;color:#94a3b8;text-transform:uppercase;letter-spacing:2px}
++.cr{position:absolute;left:24px;right:24px;height:46px;font-size:26px;white-space:nowrap}
++.cr .n{position:absolute;left:0;top:0;width:262px;overflow:hidden;font-weight:700}
++.cr .m{position:absolute;left:274px;top:17px;width:110px;height:10px;border-radius:5px;background:rgba(255,255,255,.1)}
++.cr .m .fill{background:#38bdf8}
++.cr .t{position:absolute;left:398px;top:0;width:250px;overflow:hidden;color:#cbd5e1}
++.cr .t b{color:#fff}
++.ok{color:#4ade80}.bad{color:#ff7b7b}
++.uc{top:0;height:150px;overflow:hidden}
++.uc .p{position:absolute;left:20px;top:12px;font-size:22px;color:#94a3b8;text-transform:uppercase;letter-spacing:2px;white-space:nowrap}
++.uc .w{position:absolute;left:20px;top:46px;font-size:32px;font-weight:800;white-space:nowrap;width:400px;overflow:hidden}
++.uc .w small{color:#94a3b8;font-weight:600;font-size:22px;margin-left:8px}
++.uc .q{position:absolute;right:20px;top:12px;font-size:21px;color:#94a3b8}
++.uc .x{position:absolute;right:20px;top:88px;font-size:36px;font-weight:800;font-variant-numeric:tabular-nums}
++.uc .bar{left:20px;right:20px;top:128px;height:10px}
++.uc.win{border-color:#f5c518;background:rgba(245,197,24,.09)}
++.uc .g{position:absolute;left:20px;top:92px;font-size:22px;color:#cbd5e1;white-space:nowrap}
++.tk{left:0;top:1034px;width:1920px;height:46px;background:rgba(5,10,20,.85);border-top:1px solid rgba(255,255,255,.08);font-size:23px;line-height:46px;color:#94a3b8;overflow:hidden;white-space:nowrap}
++.tk div{display:inline-block;padding-left:100%;-webkit-animation:marq 48s linear infinite;animation:marq 48s linear infinite}
++.msg{left:0;top:400px;width:1920px;text-align:center;font-size:60px;line-height:84px;color:#cbd5e1}
++.msg small{display:block;font-size:34px;color:#94a3b8}
++.fadein{-webkit-animation:fade .8s ease-out;animation:fade .8s ease-out}
++@-webkit-keyframes pulse{0%{opacity:1}50%{opacity:.25}100%{opacity:1}}@keyframes pulse{0%{opacity:1}50%{opacity:.25}100%{opacity:1}}
++@-webkit-keyframes fade{from{opacity:0}to{opacity:1}}@keyframes fade{from{opacity:0}to{opacity:1}}
++@-webkit-keyframes pop{0%{-webkit-transform:scale(.6);opacity:0}70%{-webkit-transform:scale(1.08)}100%{-webkit-transform:scale(1);opacity:1}}@keyframes pop{0%{transform:scale(.6);opacity:0}70%{transform:scale(1.08)}100%{transform:scale(1);opacity:1}}
++@-webkit-keyframes marq{from{-webkit-transform:translateX(0)}to{-webkit-transform:translateX(-100%)}}@keyframes marq{from{transform:translateX(0)}to{transform:translateX(-100%)}}
+ </style>
+ </head>
+ <body>
