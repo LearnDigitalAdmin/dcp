@@ -227,6 +227,14 @@ async function build(ctx, body, position, areaCode, opts, existing) {
   const doc = { ...v, status: existing ? existing.status : 'draft', ver: (existing ? existing.ver : 0) + 1, t: existing ? existing.t : Date.now(), by: existing ? existing.by : ctx.user.uid };
   return { pid, doc };
 }
+/** Version-checked write. The Admin SDK first runs a transaction with null (nothing cached), and returning undefined there
+ * aborts without ever reading the server: hand null back so it retries with the stored poll. */
+async function writeIfVer(pid, ver, change) {
+  const r = await rt().ref(`poll/${pid}`).transaction(cur => (cur === null ? null : cur.ver === +ver ? change(cur) : undefined));
+  if (!r.committed) throw E.conflict('Someone else changed this poll. Reload and try again.');
+  if (!r.snapshot.val()) throw E.notFound('Poll not found');
+  return r.snapshot.val();
+}
 async function votesIn(pid) { return Object.values((await rt().ref(`ptn/${pid}`).once('value')).val() || {}).reduce((a, n) => a + Math.max(0, n), 0); }
 
 async function save(ctx, body) {
@@ -254,8 +262,7 @@ async function save(ctx, body) {
     const sig = d => JSON.stringify([d.kind, d.aud, d.position, d.areaCode, d.opts.map(o => [o.id, o.label, o.aid || ''])]);
     if (sig(doc) !== sig(ex)) throw E.conflict('Voting has started: candidates, race and audience can no longer change');
   }
-  const r = await rt().ref(`poll/${pid}`).transaction(cur => (cur && cur.ver === +body.ver ? doc : undefined));
-  if (!r.committed) throw E.conflict('Someone else changed this poll. Reload and try again.');
+  await writeIfVer(pid, body.ver, () => doc);
   pollsC = null; delete boardC.a; delete boardC.s;
   await audit(ctx, 'polls.update', pid, { ver: doc.ver });
   return { ok: true, pid, ver: doc.ver };
@@ -268,11 +275,10 @@ async function status(ctx, body) {
   if (!PL.STATUSES.includes(s)) throw E.badRequest('Unknown status');
   if ((s === 'paused' || p.status === 'paused' || p.aud === 'public') && ctx.user.role !== 'root') throw E.forbidden('Only root can pause, resume or run public polls');
   if (s === 'draft' && await votesIn(pid)) throw E.conflict('A poll with votes cannot go back to draft: close it instead');
-  const r = await rt().ref(`poll/${pid}`).transaction(cur => (cur && cur.ver === +body.ver ? { ...cur, status: s, ver: cur.ver + 1 } : undefined));
-  if (!r.committed) throw E.conflict('Someone else changed this poll. Reload and try again.');
+  const saved = await writeIfVer(pid, body.ver, cur => ({ ...cur, status: s, ver: cur.ver + 1 }));
   pollsC = null; delete boardC.a; delete boardC.s;
   await audit(ctx, 'polls.status', pid, { from: p.status, to: s });
-  return { ok: true, ver: r.snapshot.val().ver };
+  return { ok: true, ver: saved.ver };
 }
 
 async function remove(ctx, body) { // root only, fresh sign-in, title typed; a live poll must be closed or paused first

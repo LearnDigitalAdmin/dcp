@@ -65,7 +65,14 @@ const database = () => ({
     once: async () => rsnap(p),
     set: async v => write(p, v),
     update: async o => { for (const [k, v] of Object.entries(o)) write(`${p}/${k}`, v); },
-    transaction: async fn => { const nv = fn(read(p)); if (nv === undefined) return { committed: false, snapshot: rsnap(p) }; write(p, nv); return { committed: true, snapshot: rsnap(p) }; },
+    // Like the Admin SDK with nothing cached: fn(null) runs first, and undefined there aborts without reading the server.
+    transaction: async fn => {
+      let nv = fn(null);
+      if (nv === undefined) return { committed: false, snapshot: { val: () => null, exists: () => false } };
+      if (read(p) != null) nv = fn(read(p)); // server disagrees with the null guess: rerun with the real value
+      if (nv === undefined) return { committed: false, snapshot: rsnap(p) };
+      write(p, nv); return { committed: true, snapshot: rsnap(p) };
+    },
     push: () => ({ key: 'k' + (++auto) })
   })
 });

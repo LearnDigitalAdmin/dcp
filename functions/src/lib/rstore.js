@@ -94,8 +94,9 @@ async function applyEvent({ e, r, uk, ev, why, by }) {
 async function releaseClaim(e, st, sn, expectEk) {
   const uk = C.unitKey({ k: 's', st, sn });
   if ((await rt().ref(`res/${e}/u/${uk}`).once('value')).val()) throw E.conflict('Results already exist for this stream: ask HQ to exclude them first');
-  const tx = await rt().ref(`res/${e}/cl/${st}/${sn}`).transaction(cur => (cur == null ? undefined : (!expectEk || cur === expectEk) ? null : undefined));
-  return tx.committed;
+  let held = false; // the first run sees null (nothing cached): return null, not undefined, so the real claim is fetched
+  const tx = await rt().ref(`res/${e}/cl/${st}/${sn}`).transaction(cur => { held = cur !== null; return cur === null || !expectEk || cur === expectEk ? null : undefined; });
+  return tx.committed && held;
 }
 
 module.exports = { releaseClaim, fs, rt, KEY, memo, bust, getElection, getRoster, regOfScope, agentRec, pushRt, pushHead, append, applyEvent, sleep };
