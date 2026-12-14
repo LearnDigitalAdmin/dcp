@@ -73,7 +73,8 @@ const database = () => ({
       if (nv === undefined) return { committed: false, snapshot: rsnap(p) };
       write(p, nv); return { committed: true, snapshot: rsnap(p) };
     },
-    push: () => ({ key: 'k' + (++auto) })
+    push: () => ({ key: 'k' + (++auto) }),
+    orderByValue: () => ({ limitToLast: n => ({ once: async () => { const e = Object.entries(read(p) || {}).sort((a, b) => a[1] - b[1]).slice(-n); return { val: () => Object.fromEntries(e), forEach: f => e.forEach(([key, v]) => f({ key, val: () => v })) }; } }) })
   })
 });
 database.ServerValue = { increment: n => ({ __inc: n }), TIMESTAMP: 1 };

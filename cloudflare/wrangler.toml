@@ -4,7 +4,8 @@ compatibility_date = "2026-12-01"
 
 # Only /api/* goes through the Worker; everything else on the domain still goes to Firebase Hosting.
 routes = [
-  { pattern = "dcpyouth.co.ke/api/*", zone_name = "dcpyouth.co.ke" }
+  { pattern = "dcpyouth.co.ke/api/*", zone_name = "dcpyouth.co.ke" },
+  { pattern = "dcpyouth.co.ke/s/*", zone_name = "dcpyouth.co.ke" }
 ]
 
 [vars]

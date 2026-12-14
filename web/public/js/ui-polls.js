@@ -29,10 +29,11 @@
     return `<div class="card"><div class="row between nowrap"><b>${esc(p.title)}</b><span class="pill ${open ? 'ok' : 'info'}">${open ? 'Open' : 'Closed'}</span></div>
       <div class="mut sm">${p.posLabel ? esc(p.posLabel) + ' · ' + esc(p.areaName) : 'Issue poll'}${p.aud === 'public' ? ' · open to everyone' : ' · members'}</div>
       ${voted ? resHTML(p) : ''}${voted && open && !can ? `<div class="mut sm mt">Your vote is in. You can change it from ${dshort(p.canChangeAt)}.</div>` : ''}${form}
+      <div class="row mt"><button class="btn xs" data-act="vShare" data-pid="${p.pid}">↗ Share this poll</button></div>
       ${voted && p.aud === 'public' && P.data && !P.data.member ? '<a class="btn xs mt" href="#/join">Join the party to vote in member polls and earn points</a>' : ''}
       <div class="mut sm mt">Opinion poll by ${esc(D.config.brand.party)}. Self-selected sample, not scientific. ${p.kind === 'nom' ? 'Runs while the nomination campaign is on.' : esc(p.opens) + ' to ' + esc(p.closes) + '.'}</div></div>`;
   }
-  const teaserCard = t => `<div class="card"><b>${esc(t.title)}</b><div class="mut sm">${t.posLabel ? esc(t.posLabel) + ' · ' + esc(t.areaName) : 'Members poll'}</div><p class="mut">Members vote and see the results. Join to take part and earn points.</p><a class="btn pri" href="#/join">✊ Join to vote</a></div>`;
+  const teaserCard = t => `<div class="card"><b>${esc(t.title)}</b><div class="mut sm">${t.posLabel ? esc(t.posLabel) + ' · ' + esc(t.areaName) : 'Members poll'}</div><p class="mut">Members vote and see the results. Join to take part and earn points.</p><div class="row"><a class="btn pri" href="#/join">✊ Join to vote</a><button class="btn" data-act="vShare" data-pid="${t.pid}">↗ Share</button></div></div>`;
   function html(full) {
     const d = P.data; if (!d) return full ? '<div class="card mt c mut">Loading…</div>' : '';
     const polls = d.polls || [], tz = d.teasers || [], lim = full ? 99 : 3;
@@ -84,6 +85,8 @@
     const cands = f.position && f.areaCode && f.areaCode !== '*' ? AP.asp.filter(a => a.position === f.position && a.areaCode === f.areaCode) : [];
     return `<div class="card glow mt"><h3>${f.pid ? 'Edit poll' : 'New poll'}</h3>
       <label class="f">Question</label><input id="pf_title" maxlength="${PL.L.title}" value="${esc(f.title)}" placeholder="e.g. Who should carry our flag as MCA?">
+      <label class="f">Share blurb (optional, shown in WhatsApp and Facebook previews)</label><input id="pf_desc" maxlength="${PL.L.desc}" value="${esc(f.desc || '')}" placeholder="One line that makes people tap">
+      ${f.pid ? `<label class="f">Preview image (optional)</label><div class="row">${f.imgV ? `<img src="${esc(D.backend.pollImageUrl({ pid: f.pid, imgV: f.imgV }))}" alt="" style="height:64px;border-radius:8px">` : '<span class="mut sm">No image: the party card is used.</span>'}<input type="file" id="pf_file" accept="image/*" hidden data-change="pfImg"><button class="btn xs" data-act="pfPick">${f.imgV ? 'Replace' : 'Add image'}</button>${f.imgV ? '<button class="btn xs red" data-act="pfImgDel">Remove</button>' : ''}</div><div class="mut sm">Landscape works best. It is resized to 1200 x 630 on your device.</div>` : '<div class="mut sm mt">Save the poll first, then you can add a preview image.</div>'}
       <div class="g2"><div><label class="f">Type</label>${sel('pf_kind', 'pfChange', f.kind, [['nom', 'Nomination (opens and closes with isNomCampaign)'], ['open', 'Independent (own dates)']])}</div>
       <div><label class="f">Audience</label>${sel('pf_aud', 'pfChange', f.aud, [['member', 'Members only']].concat(root ? [['public', 'Public: anyone with a Google account']] : []))}</div></div>
       <div class="g2"><div><label class="f">Position</label>${sel('pf_pos', 'pfChange', f.position, [['', 'Issue (no position)']].concat(POS().map(([k, v]) => [k, v.label])))}</div>
@@ -98,7 +101,7 @@
   function adminHTML() {
     const b = AP.b, rows = fRows(), pop = popularity(rows), k = b.flags.kill, off = Object.keys(k).filter(x => k[x]);
     const areas = [...new Set(b.rows.map(r => r.areaName).filter(Boolean))];
-    return `<div class="row mt"><button class="btn pri" data-act="apNew">＋ New poll</button><a class="btn" href="#/tv/polls" target="_blank" rel="noopener">📺 Poll big screen</a>
+    return `<div class="row mt"><button class="btn pri" data-act="apNew">＋ New poll</button><a class="btn" href="#/tv/polls" target="_blank" rel="noopener">📺 Poll big screen</a>${D.role() === 'root' ? '<a class="btn" href="#/admin/growth">📈 Growth</a>' : ''}
       <span class="pill ${b.flags.isNomCampaign ? 'ok' : 'warn'}">isNomCampaign ${b.flags.isNomCampaign ? 'ON' : 'OFF'}</span>${b.flags.blackout ? '<span class="pill bad">Publication blackout</span>' : ''}${off.length ? `<span class="pill bad">Switched off: ${off.map(esc).join(', ')}</span>` : ''}</div>
       ${AP.form ? formHTML() : ''}
       <div class="row mt">${sel('pfl_pos', 'apFilter', AP.f.pos, [['', 'All positions']].concat(POS().map(([k2, v]) => [k2, v.label])))}${sel('pfl_area', 'apFilter', AP.f.area, [['', 'All areas']].concat(areas.map(a => [a, a])))}${sel('pfl_ph', 'apFilter', AP.f.ph, [['', 'Any status'], ['open', 'Open'], ['closed', 'Closed'], ['draft', 'Draft'], ['paused', 'Paused'], ['waiting', 'Waiting for campaign']])}${sel('pfl_aud', 'apFilter', AP.f.aud, [['', 'Members + public'], ['member', 'Members'], ['public', 'Public']])}</div>
@@ -114,15 +117,15 @@
     mount() { if (D.can('polls')) loadBoard().catch(e => { const v = $('#apv'); if (v) v.innerHTML = `<div class="note r">Could not load polls (Ref ${D.errRef(e)})</div>`; }); }
   });
   const val = id => { const e = $('#' + id); return e ? e.value : ''; };
-  const readForm = () => { const f = AP.form; f.title = val('pf_title') || f.title; f.kind = val('pf_kind') || f.kind; f.aud = val('pf_aud') || f.aud; f.position = $('#pf_pos') ? val('pf_pos') : f.position; f.areaCode = f.position ? (val('pf_area') || '') : ''; f.opens = $('#pf_open') ? val('pf_open') : f.opens; f.closes = $('#pf_close') ? val('pf_close') : f.closes; f.manual = $('#pf_manual') ? val('pf_manual') : f.manual; f.picked = $$('.pf_asp').filter(x => x.checked).map(x => x.value); if (f.aud === 'public') f.kind = 'open'; };
+  const readForm = () => { const f = AP.form; f.title = val('pf_title') || f.title; f.desc = $('#pf_desc') ? val('pf_desc') : f.desc; f.kind = val('pf_kind') || f.kind; f.aud = val('pf_aud') || f.aud; f.position = $('#pf_pos') ? val('pf_pos') : f.position; f.areaCode = f.position ? (val('pf_area') || '') : ''; f.opens = $('#pf_open') ? val('pf_open') : f.opens; f.closes = $('#pf_close') ? val('pf_close') : f.closes; f.manual = $('#pf_manual') ? val('pf_manual') : f.manual; f.picked = $$('.pf_asp').filter(x => x.checked).map(x => x.value); if (f.aud === 'public') f.kind = 'open'; };
   D.act('apFilter', () => { AP.f = { pos: val('pfl_pos'), area: val('pfl_area'), ph: val('pfl_ph'), aud: val('pfl_aud') }; repaint(); });
   D.act('pfChange', () => { const o = AP.form.position; readForm(); if (AP.form.position !== o) { AP.form.areaCode = ''; AP.form.picked = []; } repaint(); });
   D.act('apNew', () => { AP.form = { title: '', kind: 'open', aud: 'member', position: '', areaCode: '', opens: D.todayISO(), closes: D.addDays(D.todayISO(), 14), picked: [], manual: '' }; repaint(); });
   D.act('apCancel', () => { AP.form = null; repaint(); });
-  D.act('apEdit', el => { const r = AP.b.rows.find(x => x.pid === el.dataset.pid); AP.form = { pid: r.pid, ver: r.ver, title: r.title, kind: r.kind, aud: r.aud, position: r.position, areaCode: r.areaCode || '', opens: r.opens || D.todayISO(), closes: r.closes || D.addDays(D.todayISO(), 14), picked: r.opts.filter(o => o.aid).map(o => o.aid), manual: r.opts.filter(o => !o.aid).map(o => o.label).join('\n') }; repaint(); scrollTo(0, 0); });
+  D.act('apEdit', el => { const r = AP.b.rows.find(x => x.pid === el.dataset.pid); AP.form = { pid: r.pid, ver: r.ver, imgV: r.imgV || 0, desc: r.desc || '', title: r.title, kind: r.kind, aud: r.aud, position: r.position, areaCode: r.areaCode || '', opens: r.opens || D.todayISO(), closes: r.closes || D.addDays(D.todayISO(), 14), picked: r.opts.filter(o => o.aid).map(o => o.aid), manual: r.opts.filter(o => !o.aid).map(o => o.label).join('\n') }; repaint(); scrollTo(0, 0); });
   run('apSave', async () => {
     readForm(); const f = AP.form, opts = f.areaCode === '*' ? [] : f.picked.map(aid => ({ aid })).concat(f.manual.split('\n').map(s => s.trim()).filter(Boolean).map(label => ({ label })));
-    const r = await D.backend.pollSave({ pid: f.pid, ver: f.ver, title: f.title, kind: f.kind, aud: f.aud, position: f.position, areaCode: f.areaCode, opens: f.opens, closes: f.closes, opts });
+    const r = await D.backend.pollSave({ pid: f.pid, ver: f.ver, title: f.title, desc: f.desc || '', kind: f.kind, aud: f.aud, position: f.position, areaCode: f.areaCode, opens: f.opens, closes: f.closes, opts });
     D.toast(r.created ? `${r.created.length} poll${r.created.length > 1 ? 's' : ''} saved as draft${r.skipped && r.skipped.length ? `; skipped (under 2 aspirants): ${r.skipped.join(', ')}` : ''}` : 'Saved'); AP.form = null; await loadBoard();
   });
   run('apStatus', async el => {
@@ -132,6 +135,14 @@
   });
   run('apDel', async el => { const r = AP.b.rows.find(x => x.pid === el.dataset.pid), t = prompt(`Delete this poll and ALL its votes? Type the exact title to confirm:\n${r.title}`); if (t == null) return; await D.backend.pollDelete(r.pid, t); D.toast('Deleted'); await loadBoard(); });
   run('apRecount', async el => { const r = await D.backend.pollRecount(el.dataset.pid); D.toast(`Recounted ${fmt(r.n)} ballots`); await loadBoard(); });
+
+  D.act('pfPick', () => { const f = $('#pf_file'); if (f) f.click(); });
+  run('pfImg', async el => {
+    readForm(); const file = el.files && el.files[0]; if (!file) return;
+    const data = await D.viral.resize(file, PL.L.imgBytes), r = await D.backend.pollImage(AP.form.pid, AP.form.ver, data);
+    AP.form.ver = r.ver; AP.form.imgV = r.imgV; D.toast('Image saved'); await loadBoard();
+  });
+  run('pfImgDel', async () => { readForm(); const r = await D.backend.pollImage(AP.form.pid, AP.form.ver, null); AP.form.ver = r.ver; AP.form.imgV = 0; D.toast('Image removed'); await loadBoard(); });
 
   /* detail: filterable by ward / sex / age / day */
   let DT = null;
@@ -161,9 +172,10 @@
     if (!D.can('polls')) return msg('Sign in as party staff to show live poll results.', '<div class="mt"><button class="btn pri big" data-act="tvSign">Sign in with Google</button></div>');
     if (TV.err) return msg('Could not load polls. ' + esc(TV.err));
     if (!TV.b) return msg('Connecting…');
-    if (TV.b.hidden === 'blackout') return msg('Opinion poll results are in the legal blackout around election days.');
+    if (TV.b.hidden === 'blackout') return TV.b.g && D.viral ? `<div class="tv">${hd}<div class="note mb" style="font-size:1.6vw">Opinion poll results are in the legal blackout. Participation numbers only:</div>${D.viral.tvGrowth(TV.b.g)}</div>` : msg('Opinion poll results are in the legal blackout around election days.');
     if (TV.b.hidden === 'off') return msg('The big screen is paused by HQ.');
     const rows = TV.b.rows; if (!rows.length) return msg('No polls are running.');
+    if (TV.b.g && TV.i % (rows.length + 1) === rows.length && D.viral) return `<div class="tv">${hd}${D.viral.tvGrowth(TV.b.g)}</div>`;
     const r = rows[TV.i % rows.length], mx = Math.max(1, ...r.opts.map(o => o.n)), top = [...r.opts].sort((a, b) => b.n - a.n);
     return `<div class="tv">${hd}<div class="grid3" style="grid-template-columns:2fr 1fr"><div class="card"><div class="mut" style="font-size:1.4vw">${r.posLabel ? esc(r.posLabel) + ' · ' + esc(r.areaName) : 'Issue poll'} · ${r.aud === 'public' ? 'open to everyone' : 'members'}</div><div style="font-size:2.8vw;font-weight:800;margin:.4vw 0 1vw">${esc(r.title)}</div>
       ${top.map(o => `<div style="margin:.8vw 0"><div class="row between nowrap" style="font-size:2vw"><span>${esc(o.label)}</span><b>${o.pct}% <span class="mut" style="font-size:1.4vw">${fmt(o.n)}</span></b></div><div class="barx"><i style="width:${Math.max(1, o.n * 100 / mx)}%"></i></div></div>`).join('')}

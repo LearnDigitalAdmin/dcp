@@ -5,7 +5,7 @@
   if (typeof module === 'object' && module.exports) module.exports = api;
   else { root.DCPShared = root.DCPShared || {}; root.DCPShared.poll = api; }
 })(typeof self !== 'undefined' ? self : this, function (A) {
-  const L = { title: 120, label: 60, minOpts: 2, maxOpts: 12, changeAfterMs: 3 * 864e5, maxDays: 366 };
+  const L = { title: 120, desc: 160, imgBytes: 220 * 1024, label: 60, minOpts: 2, maxOpts: 12, changeAfterMs: 3 * 864e5, maxDays: 366 };
   const KINDS = ['nom', 'open'];            // nom = follows the root flag isNomCampaign; open = independent, own dates
   const AUD = ['member', 'public'];          // public polls are created by root only
   const STATUSES = ['draft', 'live', 'paused', 'closed']; // paused = root's per-poll kill switch
@@ -30,6 +30,7 @@
     v.title = clean(i.title, L.title); if (v.title.length < 6) bad('title', 'Write the question (at least 6 characters)');
     v.kind = KINDS.includes(i.kind) ? i.kind : 'open'; v.aud = AUD.includes(i.aud) ? i.aud : 'member';
     if (v.kind === 'nom' && v.aud === 'public') bad('aud', 'Nomination polls are for members only');
+    v.desc = clean(i.desc, L.desc);
     v.position = i.position ? String(i.position) : '';
     if (v.position && !A.POSITIONS[v.position]) bad('position', 'Unknown position');
     v.areaCode = v.position ? String(i.areaCode || '') : '';

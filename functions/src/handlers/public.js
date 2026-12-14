@@ -21,7 +21,7 @@ const flags = async ctx => ({ flags: publicSubset(ctx.flags) });
 /** Ward/village leaderboards computed lazily and cached 30s, so only requested scopes cost bandwidth. */
 async function leaders(ctx, body) {
   const key = String(body.scope || 'all').replace(/[^0-9A-Za-z|_ -]/g, '').slice(0, 60);
-  const path = key === 'all' ? 'lb/m/all' : /^\d{4}$/.test(key) ? `lb/m/w/${key}` : `lb/m/v/${key}`;
+  const path = key === 'sh' ? `lb/sh/${require('../lib/points').weekKey()}` : key === 'all' ? 'lb/m/all' : /^\d{4}$/.test(key) ? `lb/m/w/${key}` : `lb/m/v/${key}`;
   const hit = lbCache.get(path);
   if (hit && Date.now() - hit.t < 30000) return hit.v;
   const snap = await admin.database().ref(path).orderByValue().limitToLast(20).once('value');

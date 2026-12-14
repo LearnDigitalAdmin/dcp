@@ -23,6 +23,8 @@ const { enforce } = require('../lib/ratelimit');
 const { verifyTurnstile } = require('../lib/turnstile');
 const { requireRole, requireRecentAuth } = require('../lib/auth');
 const { logLine } = require('../lib/trace');
+const engage = require('../lib/engage');
+const V = require('../shared/viral');
 
 const rt = () => admin.database();
 const inc = n => admin.database.ServerValue.increment(n);
@@ -74,11 +76,11 @@ const ballotRef = (p, user) => rt().ref(`pv/${p.pid}/${vkey(p, user)}`);
 /* ---------- shapes ---------- */
 function view(p, geo, idx, ph) {
   return {
-    pid: p.pid, title: p.title, kind: p.kind, aud: p.aud, position: p.position, posLabel: p.position ? A.POSITIONS[p.position].label : '', areaName: p.position ? A.areaName(geo, p.position, p.areaCode) : '',
+    pid: p.pid, title: p.title, desc: p.desc || '', imgV: p.imgV || 0, kind: p.kind, aud: p.aud, position: p.position, posLabel: p.position ? A.POSITIONS[p.position].label : '', areaName: p.position ? A.areaName(geo, p.position, p.areaCode) : '',
     phase: ph, opens: p.opens, closes: p.closes, opts: p.opts.map(o => ({ id: o.id, label: o.label, aid: o.aid || '', photoV: o.aid && idx[o.aid] ? idx[o.aid].photoV || 0 : 0 }))
   };
 }
-const teaser = (p, geo) => ({ pid: p.pid, title: p.title, posLabel: p.position ? A.POSITIONS[p.position].label : '', areaName: p.position ? A.areaName(geo, p.position, p.areaCode) : '' });
+const teaser = (p, geo) => ({ pid: p.pid, title: p.title, imgV: p.imgV || 0, posLabel: p.position ? A.POSITIONS[p.position].label : '', areaName: p.position ? A.areaName(geo, p.position, p.areaCode) : '' });
 
 /** What a voter may see: numbers, or the reason there are none. Never called for someone without a ballot. */
 async function reveal(ctx, p) {
@@ -145,7 +147,7 @@ async function vote(ctx, body) {
     if (!j) throw new AppError(403, 'JOIN_FIRST', 'Join the movement first: only members can vote in this poll');
     if (!eligible(poll, j.member)) throw E.forbidden('This poll is for members of ' + A.areaName(geoFor(flags), poll.position, poll.areaCode));
   }
-  const m = j && j.member, now = Date.now();
+  const m = j && j.member, now = Date.now(), vref = V.cleanRef(body.ref), vch = V.cleanCh(body.ch);
   const rec = { o: opt, t: now, w: m ? m.wardCode : '', s: m ? (m.sex === 'F' ? 'F' : 'M') : 'X', y: m && m.yob && new Date().getFullYear() - m.yob <= 35 ? 1 : 0, d: dayKey(now) };
   const ref = ballotRef(poll, user);
   let prev = null, why = null, cur0 = null;
@@ -168,6 +170,7 @@ async function vote(ctx, body) {
   catch (e) { await ref.set(prev || null).catch(() => { }); throw e; } // never leave a ballot that the counters do not know about
   totC.delete(pid);
   if (!prev && j && !flags.kill.points) await points.award(user.uid, 'poll_vote', j.profile).catch(e => logLine('WARNING', 'poll points failed', { msg: String(e.message).slice(0, 80) })); // same points whichever option is chosen
+  if (!prev) engage.voted(pid, { ref: vref, ch: vch, voterUid: user.uid }).catch(() => { });
   return { ok: true, changed: !!prev, mine: opt, canChangeAt: now + COOL, res: await reveal(ctx, poll) };
 }
 
@@ -189,9 +192,10 @@ const sorted = all => Object.values(all).sort((a, b) => (b.t || 0) - (a.t || 0))
 const boardC = {};
 async function board(ctx, body) {
   staff(ctx); const screen = !!body.screen, role = ctx.user.role;
+  const g = screen ? await engage.summary(false).catch(() => null) : null; // participation counts only, never preferences
   if (screen) { // the big screen is a publication: it obeys the blackout and the big-screen switch
-    if (ctx.flags.kill.bigScreen && role !== 'root') return { hidden: 'off' };
-    if (PL.blackout(ctx.flags)) return { hidden: 'blackout' };
+    if (ctx.flags.kill.bigScreen && role !== 'root') return { hidden: 'off', g };
+    if (PL.blackout(ctx.flags)) return { hidden: 'blackout', g };
   }
   const key = screen ? 's' : 'a', hit = boardC[key];
   if (hit && Date.now() - hit.t < 10000) return hit.v;
@@ -200,7 +204,7 @@ async function board(ctx, body) {
     const t = await totals(p);
     return { ...view(p, geo, idx, PL.phase(p, ctx.flags)), status: p.status, ver: p.ver, n: t.n, opts: t.rows.map(r => ({ ...r, photoV: idx[r.aid] ? idx[r.aid].photoV || 0 : 0 })), areaCode: p.areaCode };
   }));
-  const v = { rows, flags: { isNomCampaign: !!ctx.flags.isNomCampaign, blackout: PL.blackout(ctx.flags), kill: { polls: ctx.flags.kill.polls, voting: ctx.flags.kill.voting, results: ctx.flags.kill.results, resultsPublic: ctx.flags.kill.resultsPublic } } };
+  const v = { g, rows, flags: { isNomCampaign: !!ctx.flags.isNomCampaign, blackout: PL.blackout(ctx.flags), kill: { polls: ctx.flags.kill.polls, voting: ctx.flags.kill.voting, results: ctx.flags.kill.results, resultsPublic: ctx.flags.kill.resultsPublic } } };
   boardC[key] = { t: Date.now(), v };
   return v;
 }
@@ -224,7 +228,7 @@ async function build(ctx, body, position, areaCode, opts, existing) {
   }
   if (v.aud === 'public' && ctx.user.role !== 'root') throw E.forbidden('Only root creates public polls');
   const pid = existing ? existing.pid : crypto.randomBytes(8).toString('hex');
-  const doc = { ...v, status: existing ? existing.status : 'draft', ver: (existing ? existing.ver : 0) + 1, t: existing ? existing.t : Date.now(), by: existing ? existing.by : ctx.user.uid };
+  const doc = { ...v, imgV: existing ? existing.imgV || 0 : 0, status: existing ? existing.status : 'draft', ver: (existing ? existing.ver : 0) + 1, t: existing ? existing.t : Date.now(), by: existing ? existing.by : ctx.user.uid };
   return { pid, doc };
 }
 /** Version-checked write. The Admin SDK first runs a transaction with null (nothing cached), and returning undefined there
@@ -288,6 +292,8 @@ async function remove(ctx, body) { // root only, fresh sign-in, title typed; a l
   if (PL.phase(p, ctx.flags) === 'open') throw E.conflict('Close or pause the poll first');
   await rt().ref().update({ [`poll/${pid}`]: null, [`pv/${pid}`]: null, [`pt/${pid}`]: null, [`ptn/${pid}`]: null });
   pollsC = null; totC.delete(pid); delete boardC.a; delete boardC.s;
+  await rt().ref().update({ [`eng/${pid}`]: null, [`eu/${pid}`]: null });
+  await admin.firestore().collection('pollImages').doc(pid).delete().catch(() => { });
   await audit(ctx, 'polls.delete', pid, { votes: 'removed' });
   return { ok: true };
 }
@@ -310,4 +316,4 @@ async function recount(ctx, body) {
   return { ok: true, n: Object.values(ptn).reduce((a, n) => a + n, 0) };
 }
 
-module.exports = { publicList, list, vote, results, board, detail, save, status, remove, recount };
+module.exports = { _x: { allPolls, aspIndex, geoFor, view, teaser, totals, memberOf, eligible, ballotRef, reveal, off, checkPid, staff, writeIfVer, invalidate: () => { pollsC = null; delete boardC.a; delete boardC.s; }, rt }, publicList, list, vote, results, board, detail, save, status, remove, recount };

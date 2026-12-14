@@ -431,3 +431,22 @@ Promise (from M6 manifesto) → project (budget, owner, dates, location) → sta
 
 ## Appendix B: Environment & secrets
 `RTDB_URL`, `FUNCTIONS_REGION` (env); Secret Manager: `DATA_KEYS` (JSON key map), `ID_PEPPER`, `TURNSTILE_SECRET`, `EDGE_KEY`. Web config in `config.js`: `firebase{apiKey,authDomain,projectId,appId,databaseURL}`, `googleClientId`, `turnstileSiteKey`, `scope`, `brand`.
+
+
+## Viral polls: share links, tracking, growth
+
+| Route | Auth | Purpose |
+|---|---|---|
+| `GET /s/<pid>?r=<refcode>&c=<channel>` | none | HTML with og:/twitter: tags (poll title, blurb, image). `/js/go.js` sends people to `#/p?id=<pid>&ref=&c=`. Edge-cached per poll (query ignored). Draft, paused and closed polls return the generic party card. |
+| `GET /public/poll?id=` | none | One open poll (public) or teaser (members). No counts before a vote. |
+| `GET /public/poll-image?pid=&v=` | none | Versioned, immutable, edge-cached poll image. |
+| `POST /public/track` `{pid, ev: view\|share, dev, ch?, ref?}` | optional | Deduplicated beacon. Never earns points by itself. Silent no-op when `kill.viral`. |
+| `POST /polls/one` `{pid}` | member | This poll, whether I may vote, my ballot, results only if I have one, my referral code. |
+| `POST /polls/vote` | member/public | Now also takes `ref`, `ch`. First ballot via a valid foreign code credits the sharer `share_vote` (held 24h). |
+| `POST /admin/polls/image` `{pid, ver, data\|null}` | staff | JPEG/PNG <= 220 KB, signature + dimensions checked. Public polls: root only. |
+| `POST /root/polls/growth` | root | Totals, 14-day series, channels, per-poll funnel, weekly top sharers. |
+| `POST /public/leaders {scope:'sh'}` | none | This week's top mobilisers (score = verified votes + 5 x joins). |
+| `POST /member/self-register`, `/member/reconcile` | user | Now accept `rpid`, `rch` (poll and channel that brought the person). |
+
+RTDB (server only): `eng/{pid}/{t,ch,d}`, `eng/_g/...`, `eu/{pid}/{deviceHash}`, `shr/{uid}`, `lb/sh/{week}/{uid}`.
+Points: `poll_share` 2 (cap 3/day), `share_vote` 3 (cap 60/day, held 24h), `referral_join` 50 (existing). Views, clicks and shares alone never earn points.

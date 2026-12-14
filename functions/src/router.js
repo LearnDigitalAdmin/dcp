@@ -17,6 +17,7 @@ const meH = require('./handlers/me');
 const asp = require('./handlers/aspirants');
 const vox = require('./handlers/voices');
 const polls = require('./handlers/polls');
+const viral = require('./handlers/viral');
 const res = require('./handlers/results');
 const resA = require('./handlers/resultsAdmin');
 const demoH = require('./handlers/demo');
@@ -33,6 +34,12 @@ const ROUTES = {
   'GET /public/aspirant-photo': { h: asp.publicPhoto, auth: 'none', cache: 'public, max-age=3600, s-maxage=3600' },
   'GET /public/updates': { h: asp.publicUpdates, auth: 'none', cache: 'public, max-age=30, s-maxage=60' },
   'GET /public/polls': { h: polls.publicList, auth: 'none', cache: 'public, max-age=20, s-maxage=30, stale-while-revalidate=60' },
+  'GET /public/poll': { h: viral.pollOne, auth: 'none', cache: 'public, max-age=15, s-maxage=20, stale-while-revalidate=60' },
+  'GET /public/poll-image': { h: viral.pollImage, auth: 'none' },
+  'POST /public/track': { h: viral.track, auth: 'optional' },
+  'POST /polls/one': { h: viral.one, auth: 'user' },
+  'POST /admin/polls/image': { h: viral.image, auth: 'user', strict: true, max: 330 * 1024 },
+  'POST /root/polls/growth': { h: viral.growth, auth: 'user', strict: true },
   'POST /polls/list': { h: polls.list, auth: 'user' },
   'POST /polls/vote': { h: polls.vote, auth: 'user' },
   'POST /polls/results': { h: polls.results, auth: 'user' },
@@ -116,6 +123,13 @@ async function clientError(ctx, body) {
   return { ok: true };
 }
 
+const SHARE_RE = /^\/s\/([a-f0-9]{16})$/;
+const SHARE_ROUTE = { h: viral.page, auth: 'none', cache: 'public, max-age=60, s-maxage=120, stale-while-revalidate=300' };
+function sendHtml(res, html, cache) {
+  res.set({ 'Content-Type': 'text/html; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': cache || 'no-store',
+    'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'" });
+  res.status(200).send(html);
+}
 function send(res, status, body, cache, ref, open) {
   res.set({ ...(open ? { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Partner-Key', 'Access-Control-Expose-Headers': 'X-Ref', 'Vary': 'X-Partner-Key' } : {}), 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': cache || 'no-store', ...(ref ? { 'X-Ref': ref } : {}) });
   res.status(status).send(JSON.stringify(body));
@@ -128,12 +142,14 @@ async function handle(req, res) {
   const t0 = Date.now();
   const ctx = { ref, route: key, ip: req.headers['cf-connecting-ip'] || req.ip || '', query: req.query || {}, user: null, flags: null, pk: String(req.headers['x-partner-key'] || '').slice(0, 80), cache: null };
   try {
-    if (process.env.FUNCTIONS_EMULATOR !== 'true' && process.env.EDGE_REQUIRED === 'true') {
+    const sm = req.method === 'GET' || req.method === 'HEAD' ? SHARE_RE.exec(path) : null;   // the preview page is public and harmless: no edge key needed
+    if (!sm && process.env.FUNCTIONS_EMULATOR !== 'true' && process.env.EDGE_REQUIRED === 'true') {
       const ek = secrets.EDGE_KEY.value();
       if (ek && req.headers['x-edge-key'] !== ek) throw new AppError(403, 'EDGE_ONLY', 'Direct access is not allowed');
     }
     if (req.method === 'OPTIONS') { res.set({ 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Partner-Key', 'Access-Control-Max-Age': '600' }); return res.status(204).end(); }
-    const r = ROUTES[key];
+    const r = sm ? SHARE_ROUTE : ROUTES[key];
+    if (sm) ctx.params = { pid: sm[1] };
     if (!r) { if (LATER.some(rx => rx.test(path))) throw E.notImpl(path); throw E.notFound('Unknown route'); }
     if (req.rawBody && req.rawBody.length > (r.max || 300 * 1024)) throw new AppError(413, 'TOO_LARGE', 'Payload too large');
     ctx.flags = await getFlags();
@@ -144,9 +160,10 @@ async function handle(req, res) {
     // log state-changing calls (not the polled public reads or the client error beacon)
     if (req.method !== 'GET' && !key.startsWith('POST /public/') && !key.startsWith('POST /screen/') && key !== 'POST /log/error') logLine('INFO', `${key} 200 ${Date.now() - t0}ms ref=${ref}`, { ref, route: key, status: 200, ms: Date.now() - t0, uid: ctx.user ? ctx.user.uid : null, result: out && out.status });
     if (out && out.raw) { // binary (aspirant photo)
-      res.set({ 'Content-Type': out.raw.type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-store', 'Content-Security-Policy': "default-src 'none'" });
+      res.set({ 'Content-Type': out.raw.type, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': ctx.cache || 'private, no-store', 'Content-Security-Policy': "default-src 'none'" });
       return res.status(200).send(out.raw.buf);
     }
+    if (out && out.html) return sendHtml(res, out.html, ctx.cache || r.cache);
     return send(res, 200, out, ctx.cache || r.cache, ref, r.open);
   } catch (e) {
     const err = e instanceof AppError ? e : Object.assign(new AppError(500, 'INTERNAL', 'Something went wrong'), { stack: e.stack, cause: e });

@@ -61,6 +61,11 @@
         "all": {
           ".indexOn": ".value"
         }
+      },
+      "sh": {
+        "$week": {
+          ".indexOn": ".value"
+        }
       }
     },
     "aspIdx": {},
@@ -91,6 +96,9 @@
         }
       }
     },
-    "pk": {}
+    "pk": {},
+    "eng": {},
+    "eu": {},
+    "shr": {}
   }
 }

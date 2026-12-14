@@ -14,6 +14,8 @@
     referral_join:    { pts: 50, label: 'A friend you invited joined', cap: { day: 40 }, hold: true },
     referral_bonus:   { pts: 0, label: 'Invite milestone', cap: {} },
     share_click:      { pts: 1, label: 'Your link was opened', cap: { day: 20 } },
+    poll_share:       { pts: 2, label: 'Shared a poll', cap: { day: 3 } },
+    share_vote:       { pts: 3, label: 'A friend voted through your link', cap: { day: 60 }, hold: true },
     poll_vote:        { pts: 10, label: 'Took part in a poll', cap: { day: 3 } },
     opinion_approved: { pts: 5, label: 'A campaign answered your voice', cap: { day: 3 } },
     event_rsvp:       { pts: 10, label: 'RSVP to an event', cap: { day: 3 } },

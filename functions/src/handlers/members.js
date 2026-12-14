@@ -8,6 +8,7 @@ const V = require('../shared/validate');
 const { create: createGeo } = require('../shared/geo');
 const geoData = require('../shared/geo-nakuru');
 const secrets = require('../lib/secrets');
+const engage = require('../lib/engage');
 const { hmacHex, makeCipher, safeEqual, refCode } = require('../lib/crypto');
 const live = require('../lib/live');
 const points = require('../lib/points');
@@ -104,7 +105,8 @@ async function makeProfile(uid, user, v, h, mid) {
 }
 async function readProfile(uid) { return (await rtdb().ref(`users/${uid}`).once('value')).val(); }
 
-async function giveJoinPoints(ctx, uid, profile, refCodeIn) {
+async function giveJoinPoints(ctx, uid, profile, refCodeIn, src) {
+  if (src && !ctx.flags.kill.viral) await engage.joined(/^[a-f0-9]{16}$/.test(String(src.pid || '')) ? src.pid : '', { ref: refCodeIn ? String(refCodeIn).toUpperCase().slice(0, 8) : '', ch: String((src && src.ch) || '').slice(0, 2), uid });
   if (ctx.flags.kill.points) return;
   await points.award(uid, 'signup', profile); await points.award(uid, 'profile_complete', profile);
   if (refCodeIn && !ctx.flags.kill.referrals) {
@@ -140,7 +142,7 @@ async function selfRegister(ctx, body) {
   const profile = await makeProfile(user.uid, user, v, h); t('profile written');
   await live.applyDeltas(live.merge(live.statsDelta(v, 1), { [`live/stats/w/${v.wardCode}/linked`]: 1, 'live/stats/linked': 1 })); t('live stats updated');
   await live.pushFeed([{ dn: profile.dn, w: v.wardCode }]); t('feed pushed');
-  await giveJoinPoints(ctx, user.uid, profile, body.ref); t('points awarded');
+  await giveJoinPoints(ctx, user.uid, profile, body.ref, { pid: body.rpid, ch: body.rch }); t('points awarded');
   return { status: 'ok', profile: await readProfile(user.uid) };
 }
 
@@ -178,7 +180,7 @@ async function reconcile(ctx, body) {
   const v = { otherNames: m.otherNames, surname: m.surname, wardCode: m.wardCode, village: m.village };
   const profile = await makeProfile(user.uid, user, v, h);
   await live.applyDeltas({ 'live/stats/linked': 1, [`live/stats/w/${m.wardCode}/linked`]: 1 });
-  await giveJoinPoints(ctx, user.uid, profile, body.ref);
+  await giveJoinPoints(ctx, user.uid, profile, body.ref, { pid: body.rpid, ch: body.rch });
   await audit(ctx, 'members.reconcile', h.slice(0, 12), null);
   return { status: 'merged', profile: await readProfile(user.uid) };
 }
