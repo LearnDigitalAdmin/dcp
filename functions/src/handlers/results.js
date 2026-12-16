@@ -122,7 +122,8 @@ async function photo(ctx, body) {
 
 /* ---------------- step 1: first entry -> server-signed token (stateless; nothing stored) ---------------- */
 async function stage(ctx, body) {
-  await govern(); const a = await authUnit(ctx, body); await enforce(`rs:${ctx.user.uid}`, 40, 60);
+  requireRole(ctx.user, ['pagent', 'tally']); await enforce(`rs:${ctx.user.uid}`, 40, 60); await govern();   // outsiders never consume the shared ceiling
+  const a = await authUnit(ctx, body);
   const nf = formOf(a, body.f);
   const tok = C.signStep(KEY(), { u: ctx.user.uid, e: a.e, r: a.r, uk: a.uk, h: formHash(a, nf), iat: Date.now() });
   return { tok, flags: nf.flags, valid: nf.valid, minWaitMs: minWait() };
@@ -130,7 +131,8 @@ async function stage(ctx, body) {
 
 /* ---------------- step 2: blind re-entry must equal step 1; then ONE transaction seals it forever ---------------- */
 async function confirm(ctx, body) {
-  await govern(); const a = await authUnit(ctx, body); await enforce(`rc:${ctx.user.uid}`, 20, 60);
+  requireRole(ctx.user, ['pagent', 'tally']); await enforce(`rc:${ctx.user.uid}`, 20, 60); await govern();
+  const a = await authUnit(ctx, body);
   const key = KEY(), st = C.readStep(key, body.tok);
   if (!st || st.u !== ctx.user.uid || st.e !== a.e || st.r !== a.r || st.uk !== a.uk) throw E.badRequest('Start again: enter the numbers first');
   const age = Date.now() - st.iat; if (age > TOKEN_TTL_MS) throw E.badRequest('Entry expired: start again'); if (age < minWait()) throw E.badRequest('Re-enter the numbers from the form, do not copy them');
@@ -241,6 +243,7 @@ async function buildLive(e, r) {
 }
 async function pubStations(ctx) {
   await gate(ctx); const e = q1(ctx, 'e', C.ID.e), r = q1(ctx, 'r', C.ID.r), w = q1(ctx, 'w', /^\d{4}$/), m = await metaOf(e), rc = raceOf(m, r);
+  if (!C.WARD[w]) throw E.badRequest('Bad w');   // unknown wards must never reach Firestore
   const rows = await S.memo(`stn:${e}:${r}:${w}`, 3000, async () => {
     const s = await rt().ref(`res/${e}/d/${r}/s`).orderByChild('w').equalTo(w).once('value'), out = [];
     s.forEach(x => { out.push({ ...x.val() }); }); return out;
@@ -248,13 +251,27 @@ async function pubStations(ctx) {
   const ro = (await S.getRoster(e, C.WARD[w])) || {};
   return { e, r, w, stations: rows.map(x => ({ st: x.ct, sn: x.sn, name: `${(ro[x.ct] || {}).n || x.ct} · ${x.sn}`, excluded: !!x.x, flags: x.fl ? x.fl.split(',') : [], t: x.t, ...R.stats({ n: 1, reg: x.reg, cast: x.cast, rej: x.rej, valid: x.valid, v: x.v }, null, rc.cands) })) };
 }
+/* Ledger entries are immutable, so each instance reads each one from Firestore at most once an hour, however many
+ * different ?after=&limit= combinations are requested. */
+const ledC = new Map(), LED_MAX = 6000, LED_TTL = 3600000;
+async function ledgerRange(e, from, to) {
+  const now = Date.now(), has = s => { const c = ledC.get(C.ledgerId(e, s)); return c && now - c.t < LED_TTL; };
+  let a = from; while (a <= to && has(a)) a++;
+  if (a <= to) {
+    const D = admin.firestore.FieldPath.documentId();
+    const snap = await fs().collection('ledger').where(D, '>', C.ledgerId(e, a - 1)).where(D, '<=', C.ledgerId(e, to)).orderBy(D).limit(to - a + 1).get();
+    for (const d of snap.docs) { const x = d.data(); ledC.set(C.ledgerId(e, x.seq), { t: now, v: { seq: x.seq, prev: x.prev, hash: x.hash, c: x.c } }); }
+  }
+  const out = []; for (let s = from; s <= to; s++) { const c = ledC.get(C.ledgerId(e, s)); if (c) out.push(c.v); }
+  while (ledC.size > LED_MAX) ledC.delete(ledC.keys().next().value);
+  return out;
+}
 async function pubLedger(ctx) {
-  await gate(ctx); const e = q1(ctx, 'e', C.ID.e), after = Math.max(0, parseInt(q1(ctx, 'after') || '0', 10) || 0), lim = Math.min(200, parseInt(q1(ctx, 'limit') || '100', 10) || 100);
+  await gate(ctx); const e = q1(ctx, 'e', C.ID.e), after = Math.max(0, parseInt(q1(ctx, 'after') || '0', 10) || 0), lim = Math.max(1, Math.min(200, parseInt(q1(ctx, 'limit') || '100', 10) || 100));
   await metaOf(e);
-  const D = admin.firestore.FieldPath.documentId();
-  const snap = await fs().collection('ledger').where(D, '>', C.ledgerId(e, after)).where(D, '<=', C.ledgerId(e, 99999999)).orderBy(D).limit(lim).get();
-  const h = (await rt().ref(`res/${e}/head`).once('value')).val() || { seq: 0 };
-  return { e, genesis: C.genesis(e), head: { seq: h.seq, hash: h.h || null }, entries: snap.docs.map(d => { const x = d.data(); return { seq: x.seq, prev: x.prev, hash: x.hash, c: x.c }; }) };
+  const h = await S.memo('head:' + e, 2000, async () => (await rt().ref(`res/${e}/head`).once('value')).val() || { seq: 0 });
+  const entries = await ledgerRange(e, after + 1, Math.min(h.seq || 0, after + lim));
+  return { e, genesis: C.genesis(e), head: { seq: h.seq, hash: h.h || null }, entries };
 }
 
 module.exports = { buildLive, metaOf, raceOf, claim, home, photo, stage, confirm, form, pubIndex, pubMeta, pubHead, pubLive, pubStations, pubLedger };

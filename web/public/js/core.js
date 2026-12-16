@@ -112,7 +112,7 @@
   window.addEventListener('unhandledrejection', e => D.errRef(e.reason, 'promise'));
 
   D.nameOf = r => `${r.otherNames.split(' ')[0]} ${r.surname}`;
-  D.csv = rows => rows.map(r => r.map(c => { const s = String(c == null ? '' : c); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(',')).join('\r\n');
+  D.csv = rows => rows.map(r => r.map(c => { let s = String(c == null ? '' : c); if (/^[=@\t\r]|^[+-](?!\d)/.test(s)) s = "'" + s; return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(',')).join('\r\n');
   D.download = (name, text, type) => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['﻿' + text], { type: type || 'text/csv;charset=utf-8' })); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); };
   D.countUp = (el, to) => {
     const from = +el.dataset.v || 0; el.dataset.v = to; if (from === to) { el.textContent = D.fmt(to); return; }

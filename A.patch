@@ -1,0 +1,15 @@
+diff --git a/database.rules.json b/database.rules.json
+index 070f5bc..2f102ba 100644
+--- a/database.rules.json
++++ b/database.rules.json
+@@ -2,8 +2,8 @@
+   "rules": {
+     ".read": false,
+     ".write": false,
+-    "live": { ".read": "auth != null && auth.token.role != null" },
+-    "public": { ".read": "auth != null && auth.token.role != null" },
++    "live": { ".read": "auth != null && (auth.token.role === 'root' || auth.token.role === 'special' || auth.token.role === 'candidate' || auth.token.role === 'agent' || auth.token.role === 'pagent' || auth.token.role === 'tally')" },
++    "public": { ".read": "auth != null && (auth.token.role === 'root' || auth.token.role === 'special' || auth.token.role === 'candidate' || auth.token.role === 'agent' || auth.token.role === 'pagent' || auth.token.role === 'tally')" },
+     "users": {
+       "$uid": {
+         ".read": "auth != null && auth.uid === $uid"

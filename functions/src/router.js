@@ -9,6 +9,7 @@ const { logError } = require('./lib/audit');
 const { enforce } = require('./lib/ratelimit');
 const secrets = require('./lib/secrets');
 const { logLine } = require('./lib/trace');
+const { clientIp, edgeOk } = require('./lib/clientip');
 const members = require('./handlers/members');
 const adminH = require('./handlers/admin');
 const rootH = require('./handlers/root');
@@ -119,7 +120,7 @@ const LATER = [/^\/editor/];
 
 async function clientError(ctx, body) {
   await enforce(`cerr:${ctx.ip}`, 20, 60);
-  await logError({ ...ctx, ref: String(body.ref || ctx.ref).slice(0, 20), route: String(body.route || '').slice(0, 80) }, { status: 0, code: 'CLIENT', message: String(body.message || '').slice(0, 300) }, { ua: String(body.ua || '').slice(0, 120), ver: body.ver || null });
+  await logError({ ...ctx, ref: String(body.ref || ctx.ref).slice(0, 20), route: String(body.route || '').slice(0, 80) }, { status: 0, code: 'CLIENT', message: String(body.message || '').slice(0, 300) }, { ua: String(body.ua || '').slice(0, 120), ver: String(body.ver || '').slice(0, 20) || null });
   return { ok: true };
 }
 
@@ -140,13 +141,13 @@ async function handle(req, res) {
   const path = req.path.replace(/^\/api/, '').replace(/\/+$/, '') || '/';
   const key = `${req.method} ${path}`;
   const t0 = Date.now();
-  const ctx = { ref, route: key, ip: req.headers['cf-connecting-ip'] || req.ip || '', query: req.query || {}, user: null, flags: null, pk: String(req.headers['x-partner-key'] || '').slice(0, 80), cache: null };
+  const ctx = { ref, route: key, ip: '', edge: false, query: req.query || {}, user: null, flags: null, pk: String(req.headers['x-partner-key'] || '').slice(0, 80), cache: null };
   try {
     const sm = req.method === 'GET' || req.method === 'HEAD' ? SHARE_RE.exec(path) : null;   // the preview page is public and harmless: no edge key needed
-    if (!sm && process.env.FUNCTIONS_EMULATOR !== 'true' && process.env.EDGE_REQUIRED === 'true') {
-      const ek = secrets.EDGE_KEY.value();
-      if (ek && req.headers['x-edge-key'] !== ek) throw new AppError(403, 'EDGE_ONLY', 'Direct access is not allowed');
-    }
+    const ek = secrets.EDGE_KEY.value();
+    ctx.edge = edgeOk(req, ek);            // true only when the request carries the Worker's secret
+    ctx.ip = clientIp(req, ctx.edge);
+    if (!sm && process.env.FUNCTIONS_EMULATOR !== 'true' && process.env.EDGE_REQUIRED === 'true' && ek && !ctx.edge) throw new AppError(403, 'EDGE_ONLY', 'Direct access is not allowed');
     if (req.method === 'OPTIONS') { res.set({ 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-Partner-Key', 'Access-Control-Max-Age': '600' }); return res.status(204).end(); }
     const r = sm ? SHARE_ROUTE : ROUTES[key];
     if (sm) ctx.params = { pid: sm[1] };
@@ -167,7 +168,7 @@ async function handle(req, res) {
     return send(res, 200, out, ctx.cache || r.cache, ref, r.open);
   } catch (e) {
     const err = e instanceof AppError ? e : Object.assign(new AppError(500, 'INTERNAL', 'Something went wrong'), { stack: e.stack, cause: e });
-    if (!(e instanceof AppError) || e.status >= 500) { console.error(ref, key, e); await logError(ctx, e instanceof AppError ? e : Object.assign(e, { status: 500 })); }
+    if (!(e instanceof AppError)) { console.error(ref, key, e); await logError(ctx, Object.assign(e, { status: 500 })); }   // expected refusals (4xx/501/503) never cost a Firestore write
     else if (key !== 'POST /log/error') logLine('WARNING', `${key} ${err.status} ${err.code} ref=${ref}`, { ref, route: key, status: err.status, code: err.code, msg: err.message, ms: Date.now() - t0, uid: ctx.user ? ctx.user.uid : null });  // 4xx used to leave no server log at all
     return send(res, err.status, { error: { code: err.code, message: err.status === 500 ? 'Something went wrong' : err.message, ref } }, null, ref, (ROUTES[key] || {}).open);
   }

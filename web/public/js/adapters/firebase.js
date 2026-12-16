@@ -142,11 +142,19 @@
       const pub = await api('/public/stats', null, { method: 'GET', auth: false });
       return { members: j.rows.map(r => ({ dn: r.dn, w: (D.geo.ward(r.w) || {}).name || '', pts: r.pts })), mobilisers: ((pub.leaders || {}).mobilisers || []).map(r => ({ dn: r.dn, w: (D.geo.ward(r.w) || {}).name || '', n: r.n })) };
     },
-    subscribe(cb) {
-      let off = false, un = null;
-      sdk().then(f => { if (off || !f.rtdb) return; un = f.db.onValue(f.db.ref(f.rtdb, 'live/stats'), () => cb()); }).catch(() => { });
-      const t = setInterval(cb, 30000);
-      return () => { off = true; clearInterval(t); if (un) un(); };
+    subscribe(cb) { // staff get an RTDB listener (throttled); everyone else refreshes from the edge-cached API once a minute
+      let off = false, un = null, busy = false, pending = null;
+      const fire = () => { if (!off && document.visibilityState !== 'hidden') cb(); };
+      const soon = () => { if (!pending) pending = setTimeout(() => { pending = null; fire(); }, 10000); };
+      const drop = () => { if (un) { un(); un = null; } };
+      const attach = () => {
+        if (!D.isAdmin()) return drop();
+        if (un || busy || off) return;
+        busy = true;
+        sdk().then(f => { if (!off && f.rtdb) un = f.db.onValue(f.db.ref(f.rtdb, 'live/stats'), soon, () => drop()); }).catch(() => { }).then(() => { busy = false; });
+      };
+      const first = setTimeout(attach, 5000), t = setInterval(() => { attach(); fire(); }, 60000);
+      return () => { off = true; clearTimeout(first); clearTimeout(pending); clearInterval(t); drop(); };
     },
     async reconcile(p) { return api('/member/reconcile', { ...p, ...(D.viral ? D.viral.joinSrc() : {}), turnstile: await turnstileToken('reconcile'), ref: sessionStorage.getItem('dcp.ref') || '' }); },
     async selfRegister(rec, ref) { return api('/member/self-register', { ...rec, ...(D.viral ? D.viral.joinSrc() : {}), ref, consent: true, turnstile: await turnstileToken('self-register') }); },

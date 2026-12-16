@@ -2,21 +2,8 @@
   "rules": {
     ".read": false,
     ".write": false,
-    "live": {
-      ".read": true,
-      "leaders": {
-        ".read": true
-      },
-      "stats": {
-        ".read": true
-      },
-      "feed": {
-        ".read": true
-      }
-    },
-    "public": {
-      ".read": true
-    },
+    "live": { ".read": "auth != null && (auth.token.role === 'root' || auth.token.role === 'special' || auth.token.role === 'candidate' || auth.token.role === 'agent' || auth.token.role === 'pagent' || auth.token.role === 'tally')" },
+    "public": { ".read": "auth != null && (auth.token.role === 'root' || auth.token.role === 'special' || auth.token.role === 'candidate' || auth.token.role === 'agent' || auth.token.role === 'pagent' || auth.token.role === 'tally')" },
     "users": {
       "$uid": {
         ".read": "auth != null && auth.uid === $uid"

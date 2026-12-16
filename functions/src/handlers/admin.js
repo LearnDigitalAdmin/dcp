@@ -5,7 +5,8 @@ const admin = require('firebase-admin');
 const { sha256 } = require('../lib/crypto');
 const { E } = require('../lib/errors');
 const { audit } = require('../lib/audit');
-const { requireRole } = require('../lib/auth');
+const { requireRole, requireRecentAuth } = require('../lib/auth');
+const { enforce } = require('../lib/ratelimit');
 const V = require('../shared/validate');
 const aspirants = require('./aspirants');
 const { guard } = require('../lib/flags');
@@ -16,7 +17,7 @@ const col = () => admin.firestore().collection('invites');
 const emailKey = e => sha256(String(e).trim().toLowerCase());
 
 async function addAdmin(ctx, body) {
-  const { user } = ctx; requireRole(user, ['root', 'special']);
+  const { user } = ctx; requireRole(user, ['root', 'special']); requireRecentAuth(user, 600);
   guard(ctx.flags, { feature: null, mutating: true, role: user.role });
   const email = String(body.email || '').trim().toLowerCase(), role = body.role;
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) throw E.badRequest('Valid email required');
@@ -40,6 +41,7 @@ async function addAdmin(ctx, body) {
 async function claim(ctx) {
   const { user } = ctx;
   if (!user.email) throw E.forbidden('Verified email required');
+  await enforce(`claim:${user.uid}`, 20, 3600);
   const s = await col().doc(emailKey(user.email)).get();
   if (!s.exists || s.data().status !== 'active') return { role: 'member' };
   const d = s.data();

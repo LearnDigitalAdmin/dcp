@@ -44,7 +44,7 @@ const firestore = () => ({
     for (const op of ops) await op();
     return out;
   },
-  batch: () => { const ops = []; return { update: (r, d) => ops.push(() => r.update(d)), delete: r => ops.push(() => r.delete()), commit: async () => { for (const op of ops) await op(); } }; }
+  batch: () => { const ops = [], fresh = []; return { create: (r, d) => { fresh.push(r); ops.push(() => r.create(d)); }, update: (r, d) => ops.push(() => r.update(d)), delete: r => ops.push(() => r.delete()), commit: async () => { for (const r of fresh) if ((await r.get()).exists) throw Object.assign(new Error('exists'), { code: 6 }); for (const op of ops) await op(); } }; }
 });
 firestore.FieldValue = { serverTimestamp: () => Date.now() };
 firestore.FieldPath = { documentId: () => '__name__' };

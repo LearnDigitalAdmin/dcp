@@ -22,6 +22,7 @@ const { requireRole, requireRecentAuth } = require('../lib/auth');
 
 const db = () => admin.firestore();
 const col = () => db().collection('members');
+const byUid = uid => db().collection('byUid').doc(uid);   // one membership per Google account, enforced atomically
 const rtdb = () => admin.database();
 const isExists = e => e && (e.code === 6 || e.code === 'already-exists');
 const cipher = () => makeCipher(secrets.DATA_KEYS.value());
@@ -122,6 +123,7 @@ async function selfRegister(ctx, body) {
   guard(flags, { feature: 'selfRegister', mutating: true, role: user.role });
   if (!user.email) throw E.forbidden('A verified Google account is required');
   await verifyTurnstile(body.turnstile, ctx.ip); t('turnstile ok');
+  if (ctx.edge) await enforce(`selfregip:${ctx.ip}`, 60, 3600);   // generous: mobile carriers share addresses
   await enforce(`selfreg:${user.uid}`, 5, 3600); t('rate limit ok');
   const have = await readProfile(user.uid);
   if (have) { t('already registered'); return { status: 'already', profile: have }; }
@@ -132,7 +134,10 @@ async function selfRegister(ctx, body) {
   t('validation ok');
   const v = { ...r.value, source: 'self' }, h = idHash(v.idNo);
   try {
-    await col().doc(h).create(buildDoc(v, { uid: user.uid, createdBy: user.uid }, h, cipher()));
+    const b = db().batch();
+    b.create(byUid(user.uid), { memberId: h });
+    b.create(col().doc(h), buildDoc(v, { uid: user.uid, createdBy: user.uid }, h, cipher()));
+    await b.commit();
   } catch (e) {
     if (isExists(e)) { t('member doc already exists, answering help'); return { status: 'help' }; } // deliberately generic: do not reveal whose record exists
     t('member doc create failed', { error: String(e && e.message || e).slice(0, 200) });
@@ -172,9 +177,13 @@ async function reconcile(ctx, body) {
   t('lookup done', { recordFound: snap.exists, dobMatch: okDob });  // booleans only; the client still gets one generic answer
   if (!okDob) return { status: 'no_match' };            // same answer for "no record" and "wrong DOB": no enumeration oracle
   if (m.uid && m.uid !== user.uid) return { status: 'help' };
+  // A birth year alone (no phone on file) is guessable within days: these records are linked in person at the ward office.
+  if (yearOnly && !m.phoneEnc && !m.uid) return { status: 'help' };
   await db().runTransaction(async tx => {
-    const s = await tx.get(ref);
+    const [s, u] = await Promise.all([tx.get(ref), tx.get(byUid(user.uid))]);
     if (s.data().uid && s.data().uid !== user.uid) throw E.conflict('Record already linked');
+    if (s.data().status !== 'active' || (u.exists && u.data().memberId !== h)) throw E.conflict('This account cannot be linked: visit your ward office');
+    tx.set(byUid(user.uid), { memberId: h });
     tx.update(ref, { uid: user.uid, linkedAt: FieldValue.serverTimestamp() });
   });
   const v = { otherNames: m.otherNames, surname: m.surname, wardCode: m.wardCode, village: m.village };

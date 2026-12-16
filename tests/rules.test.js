@@ -16,8 +16,9 @@ const member = () => env.authenticatedContext('u1', { role: 'member' }), other =
 test('Firestore is closed to every client, even root', async () => {
   for (const c of [env.unauthenticatedContext(), member(), root()]) { await assertFails(c.firestore().doc('members/a').get()); await assertFails(c.firestore().doc('members/a').set({ a: 1 })); }
 });
-test('RTDB: public live stats readable, never writable by clients', async () => {
-  await assertSucceeds(env.unauthenticatedContext().database().ref('live/stats/total').get());
+test('RTDB: live stats are staff-only (the public uses the cached API), never writable by clients', async () => {
+  await assertFails(env.unauthenticatedContext().database().ref('live/stats/total').get()); await assertFails(member().database().ref('live/stats/total').get());
+  await assertSucceeds(special().database().ref('live/stats/total').get());
   for (const c of [env.unauthenticatedContext(), member(), root()]) await assertFails(c.database().ref('live/stats/total').set(9999));
 });
 test('RTDB: a member reads only their own profile', async () => {
